@@ -370,8 +370,8 @@ describe('the socket', () => {
     mkdirSync(source)
     const names = ['ask.mjs', 'tools.json', 'codex-notify.mjs', 'mcp-server.mjs', 'prompt-hook.mjs']
     for (const name of names) writeFileSync(join(source, name), `old ${name}`)
-    const path = join(root, 'socket', 'worker.sock')
-    const first = await stableBinPaths(path, source)
+    const dir = join(root, 'socket')
+    const first = await stableBinPaths(dir, source)
     assert.equal(first.mcpServer, join(root, 'socket', 'bin', 'mcp-server.mjs'))
     assert.equal(first.promptHook, join(root, 'socket', 'bin', 'prompt-hook.mjs'))
     assert.equal(statSync(join(root, 'socket', 'bin')).mode & 0o777, 0o700)
@@ -379,7 +379,7 @@ describe('the socket', () => {
       assert.equal(readFileSync(join(root, 'socket', 'bin', name), 'utf8'), `old ${name}`)
       writeFileSync(join(source, name), `new ${name}`)
     }
-    await stableBinPaths(path, source)
+    await stableBinPaths(dir, source)
     for (const name of names) assert.equal(readFileSync(join(root, 'socket', 'bin', name), 'utf8'), `new ${name}`)
   })
 

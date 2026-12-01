@@ -59,7 +59,7 @@ async function setup(opts: { state?: State; storage?: Record<string, unknown>; f
   const deps = {
     clock: time.clock,
     home: HOME,
-    tools: opts.socket ? { socketPath: opts.socket, ...binPaths() } : null,
+    tools: opts.socket ? { socketPath: opts.socket, scriptsDir: dirname(opts.socket), ...binPaths() } : null,
     copy: async (text: string) => {
       if (opts.copyFails) throw new Error('no clipboard command on this system')
       copied.push(text)
@@ -1162,7 +1162,7 @@ test('repro: a launch workspaceId that workspace.list does not give still finds 
 })
 
 /** The worker over a mock host whose log lines are kept, and whose storage load can be held forever. */
-async function logged(opts: { hang?: boolean; tools?: { socketPath: string; mcpServer: string; promptHook: string } } = {}) {
+async function logged(opts: { hang?: boolean; tools?: { socketPath: string; scriptsDir: string; mcpServer: string; promptHook: string } } = {}) {
   const time = fakeClock(100 * DAY)
   const logs: string[] = []
   const host = mockHost({ storage: {}, results: { 'agents.list': { agents: [] } } })
@@ -1195,7 +1195,7 @@ test('each launch logs one line with its tag and why it was not tagged, never th
 
 test('Claude and Codex launches use copied scripts beside the socket', async () => {
   const socket = join(mkdtempSync(join(tmpdir(), 'inbox-scripts-')), 'worker.sock')
-  const t = await logged({ tools: { socketPath: socket, ...binPaths() } })
+  const t = await logged({ tools: { socketPath: socket, scriptsDir: dirname(socket), ...binPaths() } })
   const claude = await t.worker.hooks.fire('agent.launch.before', launch('claude', { terminalId: undefined }))
   const codex = await t.worker.hooks.fire('agent.launch.before', launch('codex', { agent: 'codex', terminalId: undefined }))
   const claudeCommand = String(claude.event.command)
@@ -1213,7 +1213,7 @@ test('Claude and Codex launches use copied scripts beside the socket', async () 
 test('script copy failure logs and uses install paths for the launch', async () => {
   const socket = join(mkdtempSync(join(tmpdir(), 'inbox-scripts-')), 'worker.sock')
   const install = join(socket, '..', 'missing-bin')
-  const t = await logged({ tools: { socketPath: socket, mcpServer: join(install, 'mcp-server.mjs'), promptHook: join(install, 'prompt-hook.mjs') } })
+  const t = await logged({ tools: { socketPath: socket, scriptsDir: dirname(socket), mcpServer: join(install, 'mcp-server.mjs'), promptHook: join(install, 'prompt-hook.mjs') } })
   const result = await t.worker.hooks.fire('agent.launch.before', launch('codex', { agent: 'codex', terminalId: undefined }))
   assert.match(String(result.event.command), /missing-bin\/mcp-server\.mjs/)
   assert.ok(t.logs.some(line => line.startsWith('scripts: could not copy: ')))
@@ -1235,6 +1235,10 @@ test('the hook is registered before the state loads: a launch while storage neve
 test("a worker that orca plugin check or test starts gets no socket, so it never replaces the live worker's", () => {
   assert.equal(liveTools({ ORCA_PLUGIN_TEST_ROOT: '/some/plugin' }), null)
   assert.match(liveTools({})?.socketPath ?? '', /worker\.sock$/)
+})
+
+test('launch scripts are kept in the home folder, which macOS does not clean as it does the temp folder', () => {
+  assert.equal(liveTools({}, '/home/me')?.scriptsDir, join('/home/me', '.orca-agent-inbox'))
 })
 
 test('the tracker saves through the injected store, and snoozes stay in Orca storage', async () => {
