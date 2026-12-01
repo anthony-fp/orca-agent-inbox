@@ -35,9 +35,11 @@ export function binPaths(): { mcpServer: string; promptHook: string } {
   return { mcpServer: join(root, 'bin', 'mcp-server.mjs'), promptHook: join(root, 'bin', 'prompt-hook.mjs') }
 }
 
-/** Keep launch scripts at a path that survives replacement of the installed plugin. */
-export async function stableBinPaths(path: string, source = dirname(binPaths().mcpServer)): Promise<ReturnType<typeof binPaths>> {
-  const dir = dirname(path)
+/**
+ * Keep launch scripts at a path that survives replacement of the installed plugin. `dir` must not be in a temp folder:
+ * macOS deletes temp files nothing has read for 3 days, and a launched session keeps these paths for its whole life.
+ */
+export async function stableBinPaths(dir: string, source = dirname(binPaths().mcpServer)): Promise<ReturnType<typeof binPaths>> {
   const bin = join(dir, 'bin')
   for (const folder of [dir, bin]) {
     await mkdir(folder, { recursive: true, mode: 0o700 })

@@ -39,7 +39,7 @@ export type WorkerDeps = {
   /** Codex's rollout lookup, replaceable for tests that use hand-written files. */
   codexRollout?: typeof rolloutFor
   /** The socket the agent's tools and prompt hook reach, and their scripts. Null: no socket, and launches get no tools. */
-  tools: { socketPath: string; mcpServer: string; promptHook: string } | null
+  tools: { socketPath: string; scriptsDir: string; mcpServer: string; promptHook: string } | null
   /** Writes the text to the system clipboard; throws when it cannot. Orca gives a panel no clipboard. */
   copy(text: string): Promise<void>
   /** Runs `orca <args> --json` (src/orca-cli.ts). It never throws. */
@@ -142,7 +142,7 @@ function untaggedReason(agent: string, command: string): string {
 export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening: Promise<void>; close(): Promise<void> } {
   const log = (m: string) => orca.log(m)
   const launchTools = deps.tools
-    ? stableBinPaths(deps.tools.socketPath, dirname(deps.tools.mcpServer)).then(paths => ({ ...deps.tools!, ...paths }))
+    ? stableBinPaths(deps.tools.scriptsDir, dirname(deps.tools.mcpServer)).then(paths => ({ ...deps.tools!, ...paths }))
       .catch(e => { log(`scripts: could not copy: ${message(e)}`); return deps.tools })
     : Promise.resolve(null)
   const codexLaunches = new Map<string, { kind: 'tracked' | 'skipped'; at: number }>()
@@ -783,8 +783,8 @@ let worker: { close(): Promise<void> } | null = null
  * and start the worker on this machine: there it gets no socket, since one on the shared path would replace the live
  * worker's socket and remove it on close.
  */
-export function liveTools(env: NodeJS.ProcessEnv): WorkerDeps['tools'] {
-  return env.ORCA_PLUGIN_TEST_ROOT ? null : { socketPath: socketPath(), ...binPaths() }
+export function liveTools(env: NodeJS.ProcessEnv, home = homedir()): WorkerDeps['tools'] {
+  return env.ORCA_PLUGIN_TEST_ROOT ? null : { socketPath: socketPath(), scriptsDir: join(home, '.orca-agent-inbox'), ...binPaths() }
 }
 
 /** The state file in `~/.orca-agent-inbox`. None under `orca plugin check` and `orca plugin test`: Orca's own storage, so a test run never touches the folder. */

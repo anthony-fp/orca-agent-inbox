@@ -56,7 +56,7 @@ The launch hook inserts these flags right after `claude` and changes nothing els
 If the launch already sets `--mcp-config`, `--strict-mcp-config`, `--append-system-prompt` or `--settings`, the plugin tracks the session but adds no tools, and the panel says "No tools" for that agent.
 
 The MCP server (`bin/mcp-server.mjs`) and the prompt hook (`bin/prompt-hook.mjs`) are thin clients. They pass each call to the worker over a local Unix socket, `orca-agent-inbox-<uid>/worker.sock` in the system temp folder, with mode 0600 in a folder only your user can open. The worker is the only writer.
-Launch scripts run from a fixed copy beside the socket, so running sessions survive plugin updates.
+Launch scripts run from a fixed copy in `~/.orca-agent-inbox/bin`, so running sessions survive plugin updates. The copy is not in the temp folder, because macOS deletes temp files that nothing has read for 3 days.
 
 ## What it adds to each tracked `codex` launch
 
