@@ -107,7 +107,8 @@ The launch hook never runs for an Orca chat, so the manifest gives chats their o
 
 - The server sends the caller's id with each call: Orca's chat id for Claude, the thread id for Codex. The worker takes the call only when Orca's events and lists name one chat for it, outside the bots' homes (`src/chats.ts`). It has 3 s from the call's arrival to the start of the save, and else refuses with one sentence and saves nothing.
 - A chat has no prompt hook. Each answer ends with the open rows and their ids.
-- The section is in every workspace while it has an open row, with Copy, Snooze, Done and Dismiss. A press sends nothing to a chat. The panel gets the 10 newest chats with at most 50 open rows, and the number of the others (`fit` in `src/worker.ts`).
+- A row has the buttons of a terminal row, and a question has Done too. Open and Hand off use the folder of the chat's workspace. A press runs `orca agent send orca_session_id:<chat id> --text=<message>` (`sendToChat` in `src/orca-cli.ts`), never with `--now`, and has none of the terminal's send checks. The row reads "✓ Sent", "Not sent: <reason>" or "May have arrived: check the chat", also for a send that was out when the worker stopped. The label is saved before the send, and a press that cannot be saved is not sent. Nothing is sent again by itself, and only the agent, Done or Dismiss closes the row.
+- The section is in every workspace while it has an open row. The panel gets the 10 newest chats with at most 50 open rows, and the number of the others (`fit` in `src/worker.ts`).
 - At each start, the worker writes the scripts to `~/.orca-agent-inbox/bin`, with a launcher that runs the server on Orca's own runtime, and its socket's path to `~/.orca-agent-inbox/socket-path`. It never removes them, so a worker that stops leaves them to the next one.
 
 ## State

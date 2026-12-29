@@ -20,12 +20,12 @@ export type OrcaExecFile = (
 export type OrcaEnv = { platform: string; env: NodeJS.ProcessEnv; execPath: string; exists(path: string): boolean }
 
 /**
- * What a run gave. `error`: Orca answered that it did nothing. `uncertain`: no answer, or one that says the launch may
+ * What a run gave. `error`: Orca answered that it did nothing, with its error code. `uncertain`: no answer, or one that says the launch may
  * have started, so the caller must not run it again by itself.
  */
 export type OrcaReply =
   | { kind: 'ok'; result: any }
-  | { kind: 'error'; error: string }
+  | { kind: 'error'; error: string; code?: string }
   | { kind: 'uncertain'; error: string; operationId: string | null }
 
 const LOCAL: OrcaEnv = { platform: process.platform, env: process.env, execPath: process.execPath, exists: existsSync }
@@ -68,7 +68,23 @@ export function readReply(stdout: string): OrcaReply | null {
   const data = out.error?.data
   if (out.error?.code === 'agent_session_operation_unknown' || data?.launchOutcome !== undefined || operationOf(data) !== null)
     return { kind: 'uncertain', error, operationId: operationOf(data) }
-  return { kind: 'error', error }
+  return { kind: 'error', error, ...(typeof out.error?.code === 'string' ? { code: out.error.code } : {}) }
+}
+
+/** What became of a message to a chat. `unsure`: it may have arrived. */
+export type ChatSend = { state: 'sent' | 'unsure' } | { state: 'undelivered'; reason: string }
+
+/** The codes with which `orca agent send` says that the chat may have the message (`SEND_OUTCOME_UNKNOWN_CODES` in Orca's `agent-send-wait.ts`). */
+const UNSURE_CODES = ['runtime_timeout', 'runtime_unavailable', 'operation_unknown']
+
+/** Sends one message to an Orca chat. A busy chat queues it. */
+export async function sendToChat(run: (args: string[]) => Promise<OrcaReply>, chatId: string, text: string): Promise<ChatSend> {
+  // `--text=`: a separate argument that starts with "--" would be read as a flag.
+  const reply = await run(['agent', 'send', `orca_session_id:${chatId}`, `--text=${text}`])
+  if (reply.kind === 'ok' && reply.result?.status === 'accepted') return { state: 'sent' }
+  if (reply.kind !== 'error' || UNSURE_CODES.includes(reply.code ?? '')) return { state: 'unsure' }
+  // The first sentence: the next ones tell how to use the CLI.
+  return { state: 'undelivered', reason: reply.error.split(/(?<=\.)\s/)[0]!.slice(0, 160) }
 }
 
 /** Runs `orca <args> --json`. It never throws. */

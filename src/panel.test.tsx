@@ -969,33 +969,53 @@ test('Open chat sends the bot and the chat; a failed open shows its reason, whic
   await clean(view)
 })
 
-test('a chat row has only Copy, Snooze, Done and Dismiss; its options and steps are text, and Copy holds the options', async () => {
-  const copied: string[] = []
+test('a chat row has the buttons of a terminal row, and a question has Done too', async () => {
   const inputs: PressInput[] = []
-  const snoozes: string[] = []
   const host = mockHost({ requests: {
     'inbox.view': () => CHATS,
-    'inbox.snooze': ({ sessionId, id }: { sessionId: string; id: string }) => (snoozes.push(`${sessionId}:${id}`), { ok: true }),
-    'inbox.copy': ({ text }: { text: string }): CopyOutcome => (copied.push(text), { ok: true }),
     'inbox.press': (input: PressInput): PressOutcome => (inputs.push(input), { ok: true, label: null }),
   } })
   const view = await mount(panel, { host })
   assert.deepEqual(texts(view, 'Heading'), ['Codex chat · app', 'Claude chat · site'])
-  assert.deepEqual(buttons(view), ['Copy', 'Snooze', 'Done', 'Dismiss', 'Copy', 'Snooze', 'Done', 'Dismiss', 'Copy', 'Snooze', 'Dismiss'])
+  assert.deepEqual(buttons(view), [
+    'No (recommended)', 'Yes', 'Reply', 'Explain', 'Open', 'Copy', 'Snooze', 'Done', 'Dismiss',
+    'Copy npm login', 'Open npm', 'Done', 'Reply', 'Explain', 'Copy', 'Hand off', 'Snooze',
+    'Fix', 'File issue', 'Reply', 'Explain', 'Open', 'Copy', 'Hand off', 'Snooze', 'Dismiss',
+  ])
   assert.ok(view.find({ text: '1 agent needs you · 1 question · 1 task' }))
   assert.ok(view.find({ text: 'Waiting for you in its chat' }))
-  for (const text of ['• No (recommended)', '• Yes', '• npm login', '• https://npmjs.com/login', 'Relevant file: fetch.ts']) assert.ok(view.find({ text }), text)
-  const [question, task] = view.findAll({ type: 'Button', text: 'Copy' })
-  await view.press(question!)
-  await view.press(task!)
-  assert.deepEqual(copied, ['**Keep the cache?**\n\n• No (recommended)\n• Yes\n\nFile: `src/cache.ts`', 'npm login'])
-  await view.press(view.findAll({ type: 'Button', text: 'Done' })[1]!)
-  assert.deepEqual(inputs.map(i => [i.sessionId, i.id, i.action]), [['session-2', 'i1', 'done']])
-  for (const [n] of [[0], [2]]) {
-    await view.press(view.findAll({ type: 'Button', text: 'Snooze' })[n]!)
-    await view.press({ type: 'Button', text: '1 hour' })
+  await view.press({ type: 'Button', text: 'Yes' })
+  await view.press(view.findAll({ type: 'Button', text: 'Done' })[0]!)
+  assert.deepEqual(inputs.map(i => [i.sessionId, i.id, i.action, i.answer]), [['session-1', 'i1', 'answer', 'Yes'], ['session-1', 'i1', 'done', undefined]])
+  await clean(view)
+})
+
+test('a chat press whose request fails says that the answer may have arrived; Done says it failed', async () => {
+  const host = mockHost({ requests: { 'inbox.view': () => CHATS, 'inbox.press': () => { throw new Error('worker stopped') } } })
+  const view = await mount(panel, { host })
+  await view.press({ type: 'Button', text: 'Yes' })
+  assert.ok(view.find({ text: 'May have arrived: worker stopped' }))
+  await view.press(view.findAll({ type: 'Button', text: 'Done' })[0]!)
+  assert.ok(view.find({ text: 'Not sent: worker stopped' }))
+  await clean(view)
+})
+
+test('a chat reply keeps its draft and its field until Orca accepts it', async () => {
+  const label = (text: string, tone: 'success' | 'danger'): PressOutcome => ({ ok: true, label: { text, tone, copy: null } })
+  const outcomes: PressOutcome[] = [{ ok: false, refused: 'unsaved' }, label('Not sent: Busy.', 'danger'), label('May have arrived: check the chat', 'danger'), label('✓ Sent', 'success')]
+  const inputs: PressInput[] = []
+  const host = mockHost({ requests: { 'inbox.view': () => CHATS, 'inbox.press': (input: PressInput) => (inputs.push(input), outcomes.shift()!) } })
+  const view = await mount(panel, { host })
+  await view.press(view.findAll({ type: 'Button', text: 'Reply' })[0]!)
+  await view.type({ type: 'Input', label: 'Your answer' }, 'Only for a week')
+  for (const text of ['Not sent: the answer could not be saved. Press again.', 'Not sent: Busy.', 'May have arrived: check the chat']) {
+    await view.press({ type: 'Button', text: 'Send' })
+    assert.ok(view.find({ text }), text)
+    assert.equal(view.find({ type: 'Input', label: 'Your answer' })?.props.value, 'Only for a week')
   }
-  assert.deepEqual(snoozes, ['session-1:i1', 'session-2:i2'])
+  await view.press({ type: 'Button', text: 'Send' })
+  assert.equal(view.find({ type: 'Input', label: 'Your answer' }), null)
+  assert.deepEqual(inputs.map(i => i.answer), Array(4).fill('Only for a week'))
   await clean(view)
 })
 

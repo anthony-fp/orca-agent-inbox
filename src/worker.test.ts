@@ -10,7 +10,7 @@ import type { Finding, Item } from './core/types'
 import { planPath } from './core/plan'
 import { REFUSALS } from './chats'
 import { headline, needsOf } from './needs'
-import { drawnToken } from './presses'
+import { drawnToken, type PressOutcome, type RowLabel } from './presses'
 import { emptySession, type CurrentState, type State } from './state'
 import { fakeClock } from './test-clock'
 import { PRUNE_MS } from './turns'
@@ -2096,20 +2096,129 @@ test('mute stops the notice of a chat row', async () => {
   await t.end()
 })
 
-test('Done and Dismiss close a chat row and send nothing; any other press and a hand-off are refused; the empty section goes', async () => {
-  const t = await chatSetup()
-  await chatCall(t.socket, claude('chat-1'), asks('Merge PR 12?'))
-  await chatCall(t.socket, claude('chat-1'), { kind: 'finding', finding_kind: 'issue', title: 'No backoff', detail: 'It retries at once.' })
-  const press = (id: string, action: string, over = {}) => t.worker.request('inbox.press', { terminalId: '', sessionId: 'chat:chat-1', drawn: '', id, action, ...over } as never)
-  const [{ questions: [q], findings: { issues: [f] } }] = (await t.view()).sections
-  for (const [id, action] of [[q.id, 'explain'], [f.id, 'fix'], [f.id, 'issue']]) assert.deepEqual(await press(id, action), { ok: false, refused: 'invalid' })
-  assert.deepEqual(await press(q.id, 'answer', { answer: 'Yes' }), { ok: false, refused: 'invalid' })
-  assert.equal((await t.worker.request('inbox.handoff', { sessionId: 'chat:chat-1', id: f.id })).ok, false)
-  assert.deepEqual(t.saved().sessions['chat:chat-1'].presses, {}, 'no held label')
-  assert.deepEqual(await press(q.id, 'done'), { ok: true, label: null })
-  assert.deepEqual(await press(f.id, 'dismiss'), { ok: true, label: null })
+/** A chat with one question, one task and one finding; `press` presses a row of it. */
+async function answering(opts: Parameters<typeof setup>[0] = {}, caller: { agent: string; id: string } = claude('chat-1'), key = 'chat:chat-1') {
+  const t = await chatSetup(opts)
+  await chatCall(t.socket, caller, asks('Merge PR 12?'))
+  await chatCall(t.socket, caller, { kind: 'task', ask: 'Sign in to npm', steps: ['npm login'] })
+  await chatCall(t.socket, caller, { kind: 'finding', finding_kind: 'issue', title: 'No backoff', detail: 'It retries at once.' })
+  await t.time.run()
+  const section = async () => (await t.view()).sections[0]
+  const { questions: [q], tasks: [task], findings: { issues: [f] } } = await section()
+  const press = (id: string, action: string, over = {}) => t.worker.request('inbox.press', { terminalId: '', sessionId: key, drawn: '', id, action, ...over } as never) as Promise<PressOutcome>
+  return { ...t, section, q, task, f, press }
+}
+const ACCEPTED: OrcaReply = { kind: 'ok', result: { status: 'accepted', receipt: { delivery: 'admitted_queued' } } }
+
+test('Done and Dismiss close a chat row and send nothing; the empty section goes', async () => {
+  const t = await answering()
+  assert.deepEqual(await t.press(t.q.id, 'done'), { ok: true, label: null })
+  assert.deepEqual(await t.press(t.task.id, 'done'), { ok: true, label: null })
+  assert.deepEqual(await t.press(t.f.id, 'dismiss'), { ok: true, label: null })
   assert.deepEqual((await t.view()).sections, [])
   assert.equal(t.host.callsOf('terminal.sendText').length + t.orcaRuns.length, 0)
+  await t.end()
+})
+
+test('each press on a chat row sends one message that names the row, and the row stays open', async () => {
+  for (const [caller, key, id] of [[claude('chat-1'), 'chat:chat-1', 'chat-1'], [codex('thread-2'), 'chat:chat-2', 'chat-2']] as const) {
+    const t = await answering({ orca: async () => ACCEPTED }, caller, key)
+    const label = (text: string) => ({ ok: true, label: { text, tone: 'success', copy: null } })
+    assert.deepEqual(await t.press(t.q.id, 'answer', { answer: 'Yes' }), label('✓ Sent: Yes'))
+    assert.deepEqual(await t.press(t.q.id, 'reply', { answer: '--now' }), label('✓ Sent'))
+    assert.deepEqual(await t.press(t.task.id, 'reply', { answer: 'Signed in' }), label('✓ Sent'))
+    assert.deepEqual(await t.press(t.f.id, 'fix'), label(`✓ Sent: ${t.f.fix}`))
+    assert.deepEqual(await t.press(t.q.id, 'answer', { answer: 'Maybe' }), { ok: false, refused: 'invalid' })
+    assert.ok(t.orcaRuns.every(run => run.length === 4 && run.slice(0, 3).join(' ') === `agent send orca_session_id:${id}`))
+    assert.deepEqual(t.orcaRuns.map(run => run[3]), [
+      '--text=Re "Merge PR 12?": Yes', '--text=Re "Merge PR 12?": --now', '--text=Re the task you left for me, "Sign in to npm": Signed in',
+      '--text=Please address this finding you recorded: Issue: No backoff It retries at once.',
+    ])
+    const { questions, tasks, findings } = await t.section()
+    assert.deepEqual([questions.length, tasks.length, findings.issues.length], [1, 1, 1])
+    assert.equal(t.host.callsOf('terminal.sendText').length, 0)
+    await t.end()
+  }
+})
+
+test('a second press while a chat send is out sends nothing', async () => {
+  let reply: (r: OrcaReply) => void = () => {}
+  const t = await answering({ orca: () => new Promise(r => (reply = r)) })
+  const first = t.press(t.q.id, 'answer', { answer: 'Yes' })
+  const second = await t.press(t.q.id, 'answer', { answer: 'No' })
+  assert.equal(second.ok && second.label?.text, 'Sending…')
+  await t.time.run()
+  reply(ACCEPTED)
+  assert.equal(((await first) as { label: { text: string } }).label.text, '✓ Sent: Yes')
+  assert.equal(t.orcaRuns.length, 1)
+  await t.end()
+})
+
+test('a refused chat send says why and can be pressed again; one with no sure answer says it may have arrived', async () => {
+  const text = 'Re "Merge PR 12?": Yes'
+  const maybe = { text: 'May have arrived: check the chat', tone: 'danger', copy: text }
+  const refused = (why: string) => ({ text: `Not sent: ${why}`, tone: 'danger', copy: text })
+  const cases: [OrcaReply, RowLabel][] = [
+    [{ kind: 'error', error: 'No agent x on this Orca. If it runs on another host, run this there.', code: 'agent_unknown' }, refused('No agent x on this Orca.')],
+    [{ kind: 'error', error: 'The orca CLI was not found' }, refused('The orca CLI was not found')],
+    [{ kind: 'error', error: 'It may have reached the chat', code: 'operation_unknown' }, maybe],
+    [{ kind: 'error', error: 'No reply', code: 'runtime_timeout' }, maybe],
+    [{ kind: 'error', error: 'Closed', code: 'runtime_unavailable' }, maybe],
+    [{ kind: 'uncertain', error: 'no answer in 20 s', operationId: null }, maybe],
+    [{ kind: 'ok', result: {} }, maybe],
+  ]
+  let reply = ACCEPTED
+  let limit: number | undefined
+  const t = await answering({ orca: async (_, timeoutMs) => ((limit = timeoutMs), reply) })
+  for (const [n, [given, label]] of cases.entries()) {
+    reply = given
+    assert.deepEqual(await t.press(t.q.id, 'answer', { answer: 'Yes' }), { ok: true, label })
+    assert.deepEqual((await t.section()).questions[0].label, label)
+    await t.time.run()
+    assert.equal(t.orcaRuns.length, n + 1, 'nothing is sent again by itself')
+  }
+  assert.ok(limit! < 30_000, "the answer comes before Orca's 30 s limit for a panel request")
+  await t.end()
+})
+
+test('a chat press is saved before it is sent; when that save fails, nothing is sent and the row can be pressed again', async () => {
+  let isFull = false
+  const atSend: (string | undefined)[] = []
+  const t: Awaited<ReturnType<typeof answering>> = await answering({
+    rejects: () => isFull,
+    orca: async () => (atSend.push(t.saved().sessions['chat:chat-1'].presses[t.q.id]?.state), { kind: 'error', error: 'Busy.' }),
+  })
+  const label = async () => (await t.section()).questions[0].label?.text
+  isFull = true
+  assert.deepEqual(await t.press(t.q.id, 'answer', { answer: 'Yes' }), { ok: false, refused: 'unsaved' })
+  assert.deepEqual([t.orcaRuns.length, await label()], [0, undefined])
+  isFull = false
+  await t.press(t.q.id, 'answer', { answer: 'Yes' })
+  assert.deepEqual([atSend, await label()], [['sending'], 'Not sent: Busy.'])
+  isFull = true
+  assert.deepEqual(await t.press(t.q.id, 'answer', { answer: 'Yes' }), { ok: false, refused: 'unsaved' })
+  assert.deepEqual([t.orcaRuns.length, await label()], [1, 'Not sent: Busy.'], 'the label from before is back')
+  await t.end()
+})
+
+test('a chat send that was out when the worker stopped reads "May have arrived"', async () => {
+  const t = await answering({ orca: () => new Promise(() => undefined) })
+  void t.press(t.q.id, 'answer', { answer: 'Yes' }).catch(() => undefined)
+  await t.time.run()
+  const state = t.saved()
+  assert.equal(state.sessions['chat:chat-1'].presses[t.q.id].state, 'sending')
+  await t.end()
+  const next = await setup({ state })
+  assert.equal((await next.worker.request('inbox.view', undefined)).sections[0].questions[0].label?.text, 'May have arrived: check the chat')
+  await next.worker.deactivate()
+})
+
+test("Open and Hand off on a chat row use the folder of the chat's workspace", async () => {
+  const t = await answering({ orca: async () => ({ kind: 'error', error: 'No repo at path' }) })
+  assert.deepEqual(await t.worker.request('inbox.openFile', { sessionId: 'chat:chat-1', path: 'src/a.ts' }), { ok: true })
+  assert.deepEqual(t.host.callsOf('editor.open'), [{ workspaceId: 'ws-app', path: 'src/a.ts' }])
+  assert.deepEqual(await t.worker.request('inbox.handoff', { sessionId: 'chat:chat-1', id: t.f.id }), { ok: false, error: 'No repo at path' })
+  assert.equal(t.orcaRuns[0][5], 'path:/work/app')
   await t.end()
 })
 

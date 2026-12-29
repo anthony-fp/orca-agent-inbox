@@ -7,7 +7,7 @@ import type { LabelledFindings, LabelledRow, PressInput, PressOutcome, RowLabel 
 
 /** One tracked agent in the focused workspace, or an Orca chat with an open row, in any workspace. */
 export type InboxSection = {
-  /** Null for a chat: its rows have only Copy, Snooze, Done and Dismiss. */
+  /** Null for a chat. */
   terminalId: string | null
   sessionId: string
   title: string

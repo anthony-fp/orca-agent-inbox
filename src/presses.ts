@@ -1,15 +1,18 @@
 // Presses on a row (spec step 6, plans T7 and T12). An option, a typed reply, a step that runs a command, and a
-// finding's Fix or File issue each type the inbox's message into the agent's terminal; the panel does the other steps.
+// finding's Fix or File issue each type the inbox's message into the agent's terminal, or send it to the Orca chat; the
+// panel does the other steps.
 // Done and Dismiss close the row in the plugin's own state; nothing goes
 // to the agent.
 //
 // The send check: each press carries its terminal and session.
 // In the same tick as the send, the worker checks that the terminal still maps to that session and, for Codex, that
 // the prompt hook was trusted. A failed check holds the answer. A send whose result is not certain reads "Not delivered".
+// A chat has none of these checks: Orca's CLI finds it by its id and says whether it took the message.
 import { closeFinding, closeItem } from './core/ledger'
 import { findingRows, fixLabel, nowRows, stepsOf, type FindingGroups, type FindingRow, type NowGroups, type NowRow } from './core/now'
 import type { Finding, Item, Ledger } from './core/types'
 import { chatIdOf, type Handoff, type PressLabel, type SessionState, type State } from './state'
+import type { ChatSend } from './orca-cli'
 import { codexPromptAfter } from './core/codex-transcript'
 import { promptAfter } from './transcript'
 import type { Clock } from './turns'
@@ -63,8 +66,8 @@ export type PressInput = {
 
 export type PressOutcome =
   | { ok: true; label: RowLabel | null }
-  /** closed: the row closed since it was drawn. invalid: no session, or an answer with no words. */
-  | { ok: false; refused: 'closed' | 'invalid' }
+  /** closed: the row closed since it was drawn. invalid: no session, or an answer with no words. unsaved: a chat's press could not be saved, so it was not sent. */
+  | { ok: false; refused: 'closed' | 'invalid' | 'unsaved' }
 
 export type PressDeps = {
   state(): State
@@ -72,6 +75,8 @@ export type PressDeps = {
   status(terminalId: string): TerminalStatus | undefined
   /** Types the text and presses Enter. True when Orca accepted it. */
   send(terminalId: string, text: string): Promise<boolean>
+  /** Sends the text to an Orca chat. It never throws. */
+  sendToChat(chatId: string, text: string): Promise<ChatSend>
   read(sessionId: string): Promise<Buffer | null>
   /** A Claude transcript from byte `from` to its end. Null for Codex, before the file is known, and for a file shorter than `from`. */
   readTail(sessionId: string, from: number): Promise<Buffer | null>
@@ -218,8 +223,12 @@ export function rowLabel(label: PressLabel, now = 0): RowLabel {
       return { text: DONE_TEXT[label.kind](label), tone: 'success', copy: null }
     case 'held':
       return { text: 'Waits for the agent', tone: 'muted', copy: label.text }
+    case 'sent':
+      return { text: label.kind === 'reply' ? '✓ Sent' : `✓ Sent: ${label.answer}`, tone: 'success', copy: null }
+    case 'unsure':
+      return { text: 'May have arrived: check the chat', tone: 'danger', copy: label.text }
     case 'undelivered':
-      return { text: 'Not delivered', tone: 'danger', copy: label.text }
+      return { text: label.reason ? `Not sent: ${label.reason}` : 'Not delivered', tone: 'danger', copy: label.text }
   }
 }
 
@@ -278,6 +287,13 @@ function closeAsker(s: SessionState, findingId: string, now: number): SessionSta
 export function setLabel(s: SessionState, id: string, label: PressLabel): SessionState {
   const handoff = label.handoff ?? s.presses[id]?.handoff
   return { ...s, presses: { ...s.presses, [id]: handoff ? { ...label, handoff } : label } }
+}
+
+/** Takes off the label set at `at`, and puts back the row's label from `before` it. */
+export function dropLabel(s: SessionState, id: string, at: number, before: PressLabel | undefined): SessionState {
+  if (s.presses[id]?.at !== at) return s
+  const { [id]: _, ...rest } = s.presses
+  return { ...s, presses: before ? { ...rest, [id]: before } : rest }
 }
 
 export function createPresses(deps: PressDeps) {
@@ -340,6 +356,34 @@ export function createPresses(deps: PressDeps) {
     }
   }
 
+  /** The chat rows with a send out, by `<sessionId>:<rowId>`: a second press sends nothing. */
+  const sendingToChat = new Set<string>()
+
+  /** Sends a press to its chat and labels the row with the outcome. The row stays open: the agent closes it. */
+  async function pressChat(chatId: string, p: PressInput, sent: Send): Promise<PressOutcome> {
+    const key = `${p.sessionId}:${p.id}`
+    const label: PressLabel = { state: 'sending', ...sent, at: clock.now() }
+    if (sendingToChat.has(key)) return { ok: true, label: rowLabel(label) }
+    sendingToChat.add(key)
+    const before = deps.state().sessions[p.sessionId]?.presses[p.id]
+    const failed = (e: unknown) => deps.log?.(`press: save failed for ${p.id}: ${e instanceof Error ? e.message : String(e)}`)
+    try {
+      try {
+        await deps.edit(p.sessionId, cur => setLabel(cur, p.id, label))
+      } catch (e) {
+        // Not saved, so not sent: a restart could not tell that the chat may have the message.
+        failed(e)
+        await deps.edit(p.sessionId, cur => dropLabel(cur, p.id, label.at, before)).catch(failed)
+        return { ok: false, refused: 'unsaved' }
+      }
+      const outcome = await deps.sendToChat(chatId, label.text)
+      await settle(p.sessionId, p.id, label.at, outcome).catch(failed)
+      return { ok: true, label: rowLabel({ ...label, ...outcome }) }
+    } finally {
+      sendingToChat.delete(key)
+    }
+  }
+
   return {
     async press(p: PressInput): Promise<PressOutcome> {
       const before = deps.state().sessions[p.sessionId]
@@ -354,8 +398,10 @@ export function createPresses(deps: PressDeps) {
         return { ok: true, label: null }
       }
 
-      // Orca can give a chat's message to a newer conversation, so nothing is sent to one.
-      if (chatIdOf(p.sessionId) !== null || !sendOf(before.ledger, p)) return { ok: false, refused: 'invalid' }
+      const message = sendOf(before.ledger, p)
+      if (!message) return { ok: false, refused: 'invalid' }
+      const chatId = chatIdOf(p.sessionId)
+      if (chatId !== null) return pressChat(chatId, p, message)
       // Where the answer's prompt will start. Read before the check, so nothing waits between the check and the send.
       const bytes = await deps.read(p.sessionId)
 

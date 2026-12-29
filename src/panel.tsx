@@ -76,9 +76,10 @@ const PENDING: Record<PressInput['action'], RowLabel> = {
   dismiss: { text: 'Dismissed', tone: 'muted', copy: null },
 }
 
-const REFUSED: Record<'closed' | 'invalid', RowLabel> = {
+const REFUSED: Record<'closed' | 'invalid' | 'unsaved', RowLabel> = {
   closed: { text: 'Closed already', tone: 'muted', copy: null },
   invalid: { text: 'Not sent', tone: 'danger', copy: null },
+  unsaved: { text: 'Not sent: the answer could not be saved. Press again.', tone: 'danger', copy: null },
 }
 
 const rowKey = (s: InboxSection, id: string) => `${s.sessionId}:${id}`
@@ -131,16 +132,21 @@ async function press(s: InboxSection, row: Pressable, what: PressWhat): Promise<
   try {
     const out = await plugin.request('inbox.press', input)
     label = out.ok ? (out.label ?? PENDING[action]) : REFUSED[out.refused]
+    // The row can still have the label of an earlier press, which must not hide this one.
+    error = !out.ok && out.refused === 'unsaved'
     if (s.trustHook && out.ok && out.label?.copy) {
       const error = await copyText(out.label.copy)
       label = error ? { text: `Could not copy: ${error}`, tone: 'danger', copy: out.label.copy } : { text: '✓ Copied', tone: 'success', copy: null }
     }
-    if (out.ok && action === 'reply') {
+    // A chat's reply stays in its field until Orca accepts it.
+    if (out.ok && action === 'reply' && (s.terminalId !== null || out.label?.tone === 'success')) {
       update(drafts, m => ({ ...m, [key]: '' }))
       update(replying, m => ({ ...m, [key]: false }))
     }
   } catch (e) {
-    label = { text: `Not sent: ${message(e)}`, tone: 'danger', copy: null }
+    // The worker may have sent a chat's message before it stopped.
+    const isUnsure = s.terminalId === null && action !== 'done' && action !== 'dismiss'
+    label = { text: `${isUnsure ? 'May have arrived' : 'Not sent'}: ${message(e)}`, tone: 'danger', copy: null }
     error = true
   }
   update(local, m => ({ ...m, [key]: { label, pending: false, error } }))
@@ -500,7 +506,7 @@ function RowHead({ row }: { row: LabelledRow }) {
 /**
  * A question, with buttons in the inbox's order (`rowActions` and `rowKeyPlan` in `hooks/view.ts`): each option, the
  * recommended one first; "All N options" after the fourth when there are more than five; its steps; then Reply,
- * Explain, Open (with a path), Copy, Snooze and Dismiss.
+ * Explain, Open (with a path), Copy, Snooze and Dismiss. A chat's question has Done too: no transcript closes it.
  */
 function Question({ section, row }: { section: InboxSection; row: LabelledRow }) {
   const { key, label, busy } = rowState(section, row)
@@ -535,6 +541,11 @@ function Question({ section, row }: { section: InboxSection; row: LabelledRow })
         <OpenButton section={section} row={row} path={row.path} busy={busy} />
         <CopyButton section={section} row={row} source={{ kind: 'question', title: row.text, path: row.path }} busy={busy} />
         <SnoozeButton rowKey={key} busy={busy} />
+        {section.terminalId === null && (
+          <Button size="sm" variant="outline" disabled={busy} onPress={() => press(section, row, { action: 'done' })}>
+            Done
+          </Button>
+        )}
         <Button size="sm" variant="ghost" disabled={busy} onPress={() => press(section, row, { action: 'dismiss' })}>
           Dismiss
         </Button>
@@ -579,42 +590,6 @@ function Task({ section, row }: { section: InboxSection; row: LabelledRow }) {
       {read(replying)[key] === true && (
         <ReplyField section={section} row={row} hint={`Your reply to ${section.agent === 'codex' ? 'Codex' : 'Claude'}`} busy={busy} />
       )}
-      <Labels rowKey={key} label={label} />
-    </Stack>
-  )
-}
-
-/** A step as text: what the button would run, open or copy. */
-const stepText = (step: Step) => step.helps.map(h => ('command' in h ? h.command : 'path' in h ? h.path : 'url' in h ? h.url : h.text)).join(' ')
-
-/** The buttons of a chat's row. Nothing here reaches the chat. A finding has no Done. */
-function ChatButtons({ section, row, source, busy }: { section: InboxSection; row: Pressable; source: CopySource; busy: boolean }) {
-  return (
-    <Row gap="xs" wrap>
-      <CopyButton section={section} row={row} source={source} busy={busy} />
-      <SnoozeButton rowKey={rowKey(section, row.id)} busy={busy} />
-      {source.kind !== 'finding' && (
-        <Button size="sm" variant="solid" disabled={busy} onPress={() => press(section, row, { action: 'done' })}>
-          Done
-        </Button>
-      )}
-      <Button size="sm" variant="ghost" disabled={busy} onPress={() => press(section, row, { action: 'dismiss' })}>
-        Dismiss
-      </Button>
-    </Row>
-  )
-}
-
-/** A chat's question or task. Its options and steps are text, because the answer goes in the chat. */
-function ChatItem({ section, row, kind }: { section: InboxSection; row: LabelledRow; kind: 'question' | 'task' }) {
-  const { key, label, busy } = rowState(section, row)
-  const lines = [...row.choices.map(c => (c.isRec ? `${c.label} (recommended)` : c.label)), ...row.steps.map(stepText)].map(l => `• ${l}`)
-  return (
-    <Stack gap="xs">
-      <RowHead row={row} />
-      {lines.map((line, n) => <Text key={`line-${n}`} size="sm">{clip(line, 200)}</Text>)}
-      <ChatButtons section={section} row={row} source={{ kind, title: row.text, lines, steps: row.steps, path: row.path }} busy={busy} />
-      <SnoozeMenu section={section} row={row} busy={busy} />
       <Labels rowKey={key} label={label} />
     </Stack>
   )
@@ -683,29 +658,25 @@ function Finding({ section, row }: { section: InboxSection; row: LabelledFinding
           {`Relevant file: ${row.fileName}`}
         </Text>
       )}
-      {section.terminalId === null ? (
-        <ChatButtons section={section} row={row} source={source} busy={busy} />
-      ) : (
-        <Row gap="xs" wrap>
-          <Button size="sm" variant="solid" disabled={busy} onPress={() => press(section, row, { action: 'fix' })}>
-            {section.trustHook ? `Copy ${row.fix}` : row.fix}
-          </Button>
-          <Button size="sm" variant="outline" disabled={busy} onPress={() => press(section, row, { action: 'issue' })}>
-            {section.trustHook ? 'Copy issue request' : 'File issue'}
-          </Button>
-          <Button size="sm" variant="outline" disabled={busy} onPress={() => update(replying, m => ({ ...m, [key]: true }))}>
-            Reply
-          </Button>
-          <ExplainButton section={section} row={row} busy={busy} />
-          <OpenButton section={section} row={row} path={row.path} busy={busy} />
-          <CopyButton section={section} row={row} source={source} busy={busy} />
-          <HandOffButton section={section} row={row} busy={busy} />
-          <SnoozeButton rowKey={key} busy={busy} />
-          <Button size="sm" variant="ghost" disabled={busy} onPress={() => press(section, row, { action: 'dismiss' })}>
-            Dismiss
-          </Button>
-        </Row>
-      )}
+      <Row gap="xs" wrap>
+        <Button size="sm" variant="solid" disabled={busy} onPress={() => press(section, row, { action: 'fix' })}>
+          {section.trustHook ? `Copy ${row.fix}` : row.fix}
+        </Button>
+        <Button size="sm" variant="outline" disabled={busy} onPress={() => press(section, row, { action: 'issue' })}>
+          {section.trustHook ? 'Copy issue request' : 'File issue'}
+        </Button>
+        <Button size="sm" variant="outline" disabled={busy} onPress={() => update(replying, m => ({ ...m, [key]: true }))}>
+          Reply
+        </Button>
+        <ExplainButton section={section} row={row} busy={busy} />
+        <OpenButton section={section} row={row} path={row.path} busy={busy} />
+        <CopyButton section={section} row={row} source={source} busy={busy} />
+        <HandOffButton section={section} row={row} busy={busy} />
+        <SnoozeButton rowKey={key} busy={busy} />
+        <Button size="sm" variant="ghost" disabled={busy} onPress={() => press(section, row, { action: 'dismiss' })}>
+          Dismiss
+        </Button>
+      </Row>
       <SnoozeMenu section={section} row={row} busy={busy} />
       {read(replying)[key] === true && <ReplyField section={section} row={row} hint={`Your reply to ${section.agent === 'codex' ? 'Codex' : 'Claude'}`} busy={busy} />}
       <Labels rowKey={key} label={label} />
@@ -868,7 +839,6 @@ function isEmpty(s: InboxSection): boolean {
 
 function Section({ section }: { section: InboxSection }) {
   const { questions, tasks, closed, findings } = section
-  const isChat = section.terminalId === null
   return (
     <Stack gap="sm">
       <Heading level={3}>{section.title}</Heading>
@@ -890,9 +860,9 @@ function Section({ section }: { section: InboxSection }) {
         title="Questions"
         rows={questions}
         closed={closed.questions}
-        draw={row => (isChat ? <ChatItem key={row.id} section={section} row={row} kind="question" /> : <Question key={row.id} section={section} row={row} />)}
+        draw={row => <Question key={row.id} section={section} row={row} />}
       />
-      <Group title="Tasks" rows={tasks} closed={closed.tasks} draw={row => (isChat ? <ChatItem key={row.id} section={section} row={row} kind="task" /> : <Task key={row.id} section={section} row={row} />)} />
+      <Group title="Tasks" rows={tasks} closed={closed.tasks} draw={row => <Task key={row.id} section={section} row={row} />} />
       {hasFindings(section) && (
         <>
           <Group

@@ -246,9 +246,20 @@ Approve 0.6.0 at a time when no important chat works: a new server restarts each
 |---|---|
 | Ask a bot for one Claude worker that records the question "Test: pick a color?" with Red and Blue. One notification, and one section "Claude chat · <workspace>" with the options as text | |
 | The same with a Codex worker. Codex shows no approval prompt for `record` | |
-| Close both workers. The rows stay. Copy puts the question and its options on the clipboard. Done closes one row, Dismiss the other, and each section goes | |
+| Close both workers. The rows stay. Copy puts the question on the clipboard. Done closes one row, Dismiss the other, and each section goes | |
 | Ask a Claude chat to record, press `/clear`, then ask it to record again. Both rows are in one section | |
 | A new Claude terminal has the `orca-inbox` tools and no `agent-inbox` tools. In a new Codex terminal, `orca-inbox` records, and `agent-inbox` says "in this terminal, use the orca-inbox tools" | |
 | Ask a bot in its own chat to call `record`: no row | |
 | `~/.orca-agent-inbox/bin/agent-inbox.sh` names `/Applications/Orca.app/Contents/MacOS/Orca` as its runtime | |
 | Snooze a chat's row for 1 hour. The row goes, the counts drop, and the chat gets no message | |
+
+## Answers to chats (0.6.1) — pending
+
+| Step | Result |
+|---|---|
+| Ask a Claude chat to record "Test: pick a color?" with Red and Blue, then press Red. The row says "✓ Sent: Red", the chat gets the question and the answer once, and it closes the row | |
+| The same with a Codex chat | |
+| Press an option while the chat works. The chat takes the message after its current turn, and the turn does not stop | |
+| Close a chat with an open row, then press an option. Write down if the chat takes it or the row says "Not sent: …" | |
+| Press `/clear` in a chat with an open row, then press an option. The message reaches the new conversation, with the question in it | |
+| Open and Hand off on a chat's row with a file use the chat's workspace | |

@@ -12,7 +12,7 @@ import { createBots } from './bots'
 import { createChats, type AgentRow, type WorkspaceRow } from './chats'
 import { copyToClipboard } from './clipboard'
 import { fileStore } from './file-store'
-import { launchOf, runOrca, type OrcaReply } from './orca-cli'
+import { launchOf, runOrca, sendToChat, type OrcaReply } from './orca-cli'
 import { parsePlan, planGoal, planNote, planPath, type PlanView } from './core/plan'
 import { codexResumeStart, codexToolTurn, readCodexTurn, rolloutFor } from './core/codex-transcript'
 import { tagLaunch, tokenize } from './launch'
@@ -20,7 +20,7 @@ import { runInboxModel } from './model'
 import { nowRows } from './core/now'
 import { headline, isAwake, needsOf, total, type MoreChats } from './needs'
 import { createNotices } from './notices'
-import { createPresses, drawnToken, handoffText, labelledRows, rowLabel, setLabel, type PressInput, type TerminalStatus } from './presses'
+import { createPresses, drawnToken, dropLabel, handoffText, labelledRows, rowLabel, setLabel, type PressInput, type TerminalStatus } from './presses'
 import type { CopyOutcome, FocusOutcome, HandoffOutcome, InboxSection, InboxView, MuteOutcome, OpenBotChatOutcome, OpenOutcome, OtherAgent, SnoozeOutcome } from './protocol'
 import { HANDLE, binPaths, createAnswerer, listen, socketPath, stableBinPaths, writeChatFiles } from './socket'
 import { chatIdOf, chatKey, emptySession, isObject, type CurrentState, type Handoff, type PressLabel, type SessionState } from './state'
@@ -35,6 +35,8 @@ const BOTS_MS = 5 * 60_000
 /** How long the bot read waits after a status change: the end of a turn sends several. */
 const BOTS_WAIT_MS = 2000
 const OPEN_CHAT_MS = 10_000
+/** Orca ends a panel's request after 30 s. */
+const SEND_CHAT_MS = 20_000
 /** The chats and their open rows in one view. Orca refuses a panel of more than 5000 nodes, and a long row takes about 40. */
 const MAX_CHATS = 10
 const MAX_CHAT_ROWS = 50
@@ -325,10 +327,14 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     return s?.agent !== 'codex' && s?.transcript ? deps.readFrom(s.transcript, from) : null
   }
 
-  /** The session's folder: its saved `cwd`, else the first `cwd` its transcript gives. */
+  /** The session's folder: its saved `cwd`, else the first `cwd` its transcript gives. A chat's is its workspace, when that is on this machine. */
   async function dirOf(sessionId: string): Promise<string | null> {
-    const known = tracker.state().sessions[sessionId]?.cwd
+    const { cwd: known, chat } = tracker.state().sessions[sessionId] ?? {}
     if (known) return known
+    if (chat) {
+      const { workspaces } = (await orca.host.call('workspace.list', {})) as { workspaces: { id: string; path: string; hostId: string | null }[] }
+      return workspaces.find(w => w.id === chat.workspaceId && isLocal(w.hostId))?.path ?? null
+    }
     await read(sessionId)
     return tracker.state().sessions[sessionId]?.cwd ?? null
   }
@@ -452,6 +458,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
       const { accepted } = (await orca.host.call('terminal.sendText', { terminalId, text, enter: true })) as { accepted: boolean }
       return accepted
     },
+    sendToChat: (chatId, text) => sendToChat(args => deps.orca(args, SEND_CHAT_MS), chatId, text),
     read,
     readTail,
     live: () => (live ? { handles: live, at: liveAt } : null),
@@ -911,11 +918,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     const label = (handoff: Handoff): PressLabel =>
       ({ state: handoff.outcome === 'running' ? 'sending' : handoff.outcome === 'started' ? 'answered' : 'undelivered', kind: 'handoff', answer: handoff.worktree, text: '', at, handoff })
     /** Puts back the row's label from before the press, and so its Hand off. */
-    const restore = () => tracker.edit(sessionId, cur => {
-      if (cur.presses[id]?.at !== at) return cur
-      const { [id]: _, ...rest } = cur.presses
-      return { ...cur, presses: before ? { ...rest, [id]: before } : rest }
-    })
+    const restore = () => tracker.edit(sessionId, cur => dropLabel(cur, id, at, before))
     try {
       await tracker.edit(sessionId, cur => setLabel(cur, id, label({ worktree: name, operationId: null, outcome: 'running' })))
     } catch (e) {

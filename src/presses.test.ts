@@ -71,6 +71,7 @@ async function setup(opts: { accepted?: boolean; kind?: 'decide' | 'do'; helps?:
     state: () => tracker.state(),
     edit: (id, change) => tracker.edit(id, change),
     status: id => status.get(id),
+    sendToChat: async () => assert.fail('not a chat'),
     send: async (terminalId, text) => {
       sent.push({ terminalId, text })
       return opts.accepted ?? true
@@ -589,6 +590,7 @@ async function raceSetup() {
   const presses = createPresses({
     state: () => tracker.state(), edit: (id, c) => tracker.edit(id, c), status: id => status.get(id),
     send: async () => true,
+    sendToChat: async () => assert.fail('not a chat'),
     read: async () => (watch.reads++, watch.blind ? null : Buffer.from(file.text)),
     readTail: async (_id: string, from: number) => (watch.reads++, watch.blind ? null : Buffer.from(file.text).subarray(from)),
     live: () => null,

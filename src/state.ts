@@ -66,7 +66,8 @@ export const chatIdOf = (key: string): string | null => (key.startsWith('chat:')
  * undelivered: the send's result is not certain. The plugin never sends either answer again by itself.
  */
 export type PressLabel = {
-  state: 'sending' | 'answered' | 'held' | 'undelivered'
+  /** `sent` and `unsure` are for a chat: Orca's CLI says that the chat took the message, or not whether it did. */
+  state: 'sending' | 'answered' | 'held' | 'undelivered' | 'sent' | 'unsure'
   /**
    * What the press sent: a question's option, typed words on any row, a step that asks the agent to run a command,
    * a finding's Fix or File issue, Explain on any row, or Hand off on a finding or task, which sends nothing here. Only
@@ -77,6 +78,8 @@ export type PressLabel = {
   answer: string
   /** The message typed into the terminal, or that Copy copies. */
   text: string
+  /** Why Orca refused a message to a chat. */
+  reason?: string
   at: number
   /** The transcript's byte length when the send started: the answer's prompt starts at or after it. */
   from?: number
@@ -130,7 +133,7 @@ function upgradeTurn(raw: unknown): Turn[] {
   return [{ turnId: raw.turnId, exchange: raw.exchange as Exchange, nextOffset: raw.nextOffset, failures: Number(raw.failures) || 0 }]
 }
 
-const LABEL_STATES: PressLabel['state'][] = ['sending', 'answered', 'held', 'undelivered']
+const LABEL_STATES: PressLabel['state'][] = ['sending', 'answered', 'held', 'undelivered', 'sent', 'unsure']
 const LABEL_KINDS: PressLabel['kind'][] = ['answer', 'reply', 'step', 'fix', 'issue', 'explain', 'handoff']
 const HANDOFF_OUTCOMES: Handoff['outcome'][] = ['running', 'started', 'made', 'uncertain']
 
@@ -141,16 +144,17 @@ function upgradeHandoff(raw: unknown): Handoff | null {
   return { worktree: raw.worktree, operationId: typeof raw.operationId === 'string' ? raw.operationId : null, outcome }
 }
 
-/** A label saved while its send was out reads "Not delivered": the watch that would confirm it ended with the worker. */
-function upgradeLabel(raw: unknown): PressLabel[] {
+/** A label saved while its send was out reads "Not delivered": the watch that would confirm it ended with the worker. A chat may have the message. */
+function upgradeLabel(raw: unknown, isChat: boolean): PressLabel[] {
   if (!isObject(raw) || !LABEL_STATES.includes(raw.state as PressLabel['state']) || typeof raw.text !== 'string') return []
   const label: PressLabel = {
-    state: raw.state === 'sending' ? 'undelivered' : (raw.state as PressLabel['state']),
+    state: raw.state === 'sending' ? (isChat ? 'unsure' : 'undelivered') : (raw.state as PressLabel['state']),
     kind: LABEL_KINDS.includes(raw.kind as PressLabel['kind']) ? (raw.kind as PressLabel['kind']) : 'answer',
     answer: typeof raw.answer === 'string' ? raw.answer : '',
     text: raw.text,
     at: Number(raw.at) || 0,
   }
+  if (typeof raw.reason === 'string') label.reason = raw.reason
   if (typeof raw.from === 'number') label.from = raw.from
   if (typeof raw.turnId === 'string') label.turnId = raw.turnId
   if (typeof raw.paneKey === 'string') label.paneKey = raw.paneKey
@@ -164,10 +168,10 @@ function upgradeChat(raw: unknown): SessionState['chat'] {
   return { sessionId: raw.sessionId, workspaceId: raw.workspaceId, workspace: raw.workspace }
 }
 
-function upgradeSession(raw: unknown, now: number): SessionState {
+function upgradeSession(key: string, raw: unknown, now: number): SessionState {
   if (!isObject(raw)) return emptySession(now)
   const presses: Record<string, PressLabel> = {}
-  for (const [id, l] of Object.entries(isObject(raw.presses) ? raw.presses : {})) for (const label of upgradeLabel(l)) presses[id] = label
+  for (const [id, l] of Object.entries(isObject(raw.presses) ? raw.presses : {})) for (const label of upgradeLabel(l, chatIdOf(key) !== null)) presses[id] = label
   const chat = upgradeChat(raw.chat)
   return {
     offset: typeof raw.offset === 'number' ? raw.offset : 0,
@@ -216,7 +220,7 @@ export function upgradeState(raw: unknown, now = 0): CurrentState {
     if (isObject(t) && typeof t.sessionId === 'string') terminals[id] = { sessionId: t.sessionId, ...(typeof t.paneKey === 'string' ? { paneKey: t.paneKey } : {}) }
   }
   const sessions: State['sessions'] = {}
-  for (const [id, s] of Object.entries(isObject(raw.sessions) ? raw.sessions : {})) sessions[id] = upgradeSession(s, now)
+  for (const [id, s] of Object.entries(isObject(raw.sessions) ? raw.sessions : {})) sessions[id] = upgradeSession(id, s, now)
   const panes: CurrentState['panes'] = {}
   for (const [key, pane] of Object.entries(isObject(raw.panes) ? raw.panes : {})) {
     if (isObject(pane) && pane.agent === 'codex' && typeof pane.threadId === 'string' && typeof pane.codexHome === 'string')

@@ -28,7 +28,8 @@ The plugin tracks Claude Code and Codex agents that Orca launches. The first tim
 
 Claude Code and Codex chats in Orca, such as the ones a bot starts, get the `agent-inbox` MCP server with the tools `record` and `close`. A chat shows in the panel when it records something, in every workspace, with its workspace name. Its rows stay after the chat closes, until you press Done or Dismiss, and they count in the summary line, the status bar and the notifications.
 
-- A chat row has Copy, Snooze, Done and Dismiss, and a finding has no Done. You answer in the chat, so its options are text.
+- A chat row has the same buttons as a terminal row, and a question has Done too. A press sends the question and your answer to the chat as your message. A busy chat takes it after its current turn.
+- The row stays until the chat closes it, or you press Done or Dismiss. "May have arrived" means that Orca gave no clear answer: check the chat before you press again.
 - The panel shows only what the chat records. The plugin does not read the chat's transcript.
 - The panel shows the 10 newest chats, or fewer when they have many rows, and says how many more there are. The counts include them all.
 - A bot's own chat and a subagent cannot record.
@@ -62,11 +63,11 @@ Loading grants the plugin its access, so read the manifest and the sections belo
 | `terminal:send` | Types your answer, reply or hand-off into the agent's terminal when you press a button, including while the agent is working. |
 | `storage:own` | Keeps your snoozes and the notification mute in the plugin's own storage. It also reads the ledgers that a version before 0.4.7 kept there. |
 | `notifications:show` | Shows a notification for a new question or task. |
-| `workspace:read` | Lists the workspaces when you press Open, to find the one on this machine that holds the agent's folder, and when a chat records something, to find that chat's workspace. |
+| `workspace:read` | Lists the workspaces when you press Open, or Hand off on a chat's row, to find the one on this machine that holds the agent's folder, and when a chat records something, to find that chat's workspace. |
 | `workspace:write` | Opens a row's file in Orca's editor when you press Open, and shows an agent's terminal when you press Go to terminal. |
 | `workspace.changed` event | Counts again for the status bar when you go to another workspace. |
 
-The plugin keeps one ledger (questions, tasks, findings, press labels) per agent session in `~/.orca-agent-inbox/state.json`, which only your user can read. It also runs the `orca` CLI, to hand off a row, list the open terminals, read your bots' questions and open a bot's chat. It does not save bot questions.
+The plugin keeps one ledger (questions, tasks, findings, press labels) per agent session in `~/.orca-agent-inbox/state.json`, which only your user can read. It also runs the `orca` CLI, to hand off a row, list the open terminals, read your bots' questions, open a bot's chat and send your answers to chats. It does not save bot questions.
 
 ## What it adds to each tracked `claude` launch
 

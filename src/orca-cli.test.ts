@@ -46,7 +46,7 @@ test('{ok:false} with no launch in it is a clean error with its message', async 
   const error = Object.assign(new Error('Command failed'), { code: 1 })
   const stdout = JSON.stringify({ id: 'x', ok: false, error: { code: 'repo_not_found', message: 'No repo at path' } })
   const out = await runOrca(['worktree', 'create'], { execFile: stub({ error, stdout }).execFile, at: machine([]) })
-  assert.deepEqual(out, { kind: 'error', error: 'No repo at path' })
+  assert.deepEqual(out, { kind: 'error', error: 'No repo at path', code: 'repo_not_found' })
 })
 
 test('{ok:false} that says the launch outcome is unknown is uncertain, with its operation id', async () => {
