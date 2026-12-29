@@ -1,11 +1,14 @@
 // Runs src/worker.ts's createWorker(orca) over a mock host, with a fake clock, a fake file system and a fake model.
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
-import { mock } from 'node:test'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { after, mock } from 'node:test'
 import { EMPTY, applyUpdate, parseReply } from './core/ledger'
 import type { ModelResult } from './model'
 import type { OrcaReply } from './orca-cli'
 import type { Finding, Item } from './core/types'
 import { planPath } from './core/plan'
+import { REFUSALS } from './chats'
 import { headline, needsOf } from './needs'
 import { drawnToken } from './presses'
 import { emptySession, type CurrentState, type State } from './state'
@@ -14,8 +17,8 @@ import { PRUNE_MS } from './turns'
 import { RELOAD_MS, createWorker, liveStore, liveTools, readFromOrNull, type WorkerDeps } from './worker'
 import { fileStore } from './file-store'
 // @ts-expect-error: a plain Node script with no types
-import { ask } from '../bin/ask.mjs'
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { TIMEOUT_MS, ask } from '../bin/ask.mjs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { binPaths } from './socket'
@@ -65,7 +68,7 @@ async function setup(opts: { state?: State; storage?: Record<string, unknown>; f
   const deps = {
     clock: time.clock,
     home: HOME,
-    tools: opts.socket ? { socketPath: opts.socket, ...binPaths() } : null,
+    tools: opts.socket ? { socketPath: opts.socket, ...binPaths(), chatFile: join(dirname(opts.socket), '.orca-agent-inbox', 'socket-path') } : null,
     copy: async (text: string) => {
       if (opts.copyFails) throw new Error('no clipboard command on this system')
       copied.push(text)
@@ -1660,6 +1663,7 @@ test('the hook is registered before the state loads: a launch while storage neve
 test("a worker that orca plugin check or test starts gets no socket, so it never replaces the live worker's", () => {
   assert.equal(liveTools({ ORCA_PLUGIN_TEST_ROOT: '/some/plugin' }), null)
   assert.match(liveTools({})?.socketPath ?? '', /worker\.sock$/)
+  assert.equal(liveTools({}, '/home/someone')?.chatFile, '/home/someone/.orca-agent-inbox/socket-path')
 })
 
 test('the tracker saves through the injected store, and snoozes stay in Orca storage', async () => {
@@ -1899,4 +1903,309 @@ test('readFromOrNull reads from an offset; a missing file or one shorter than th
   assert.equal((await readFromOrNull(path, 6))?.toString(), '')
   writeFileSync(path, 'abc')
   assert.equal(await readFromOrNull(path, 4), null, 'a replaced, shorter file: confirm() reads it whole')
+})
+
+// Chats (docs/orca-features-spec.md, part 3).
+const APP = { ...WS, id: 'ws-app', name: 'app', path: '/work/app' }
+const BOT_HOME = { ...WS, id: 'ws-bot', name: 'bot', path: `${HOME}/.orca/bots/b-1/home` }
+const inChat = (chatId: string, sessionId: string, over: Record<string, unknown> = {}) =>
+  status('working', { workspaceId: null, workspaceListId: APP.id, paneKey: `structured-agent-session-${chatId}:leaf`, terminalId: undefined, sessionId, ...over })
+const chatRow = (sessionId: string, over: Record<string, unknown> = {}) =>
+  ({ terminalId: null, title: 'A chat', agent: 'claude', state: 'working', stateStartedAt: 1, sessionId, ...over })
+const claude = (id: string) => ({ agent: 'claude', id })
+const codex = (id: string, source = 'user') => ({ agent: 'codex', id, source })
+const asks = (text: string) => ({ kind: 'question', ask: text, options: ['Yes', 'No'], rec: 'Yes' })
+const chatCall = (socket: string, caller: unknown, args: Record<string, unknown>, type = 'record') => ask(socket, { type, caller, args }, TIMEOUT_MS)
+
+/** A failed test leaves its socket open, which would keep the whole run alive. */
+const openSockets: (() => Promise<void> | undefined)[] = []
+after(async () => { for (const close of openSockets) await close() })
+
+/** A worker that saw a Claude chat (chat-1, session agent-1) and a Codex chat (chat-2, thread-2) in the workspace `app`. `rows` is what Orca lists; change it as Orca's list changes. */
+async function chatSetup(opts: Parameters<typeof setup>[0] = {}) {
+  const socket = opts.socket ?? newSocket()
+  const rows: unknown[] = [chatRow('agent-1'), chatRow('thread-2', { agent: 'codex' })]
+  const t = await setup({ list: [WS, APP, BOT_HOME], agents: () => ({ agents: rows }), ...opts, socket })
+  openSockets.push(t.close)
+  await t.worker.emit('agent.status.changed', inChat('chat-1', 'agent-1'))
+  await t.worker.emit('agent.status.changed', inChat('chat-2', 'thread-2'))
+  await t.time.run()
+  const view = async () => t.worker.request('inbox.view', undefined)
+  const items = (key: string) => t.saved().sessions[key]?.ledger.items.map(i => i.ask)
+  return { ...t, socket, rows, view, items, end: async () => { await t.close(); await t.worker.deactivate() } }
+}
+
+test('a Claude chat and a Codex chat each record into a session of their own, with one notice for each row', async () => {
+  const t = await chatSetup()
+  const one = await chatCall(t.socket, claude('chat-1'), asks('Merge PR 12?'))
+  assert.match(one.text, /^Recorded\. .* Open here: i1 "Merge PR 12\?"\.$/)
+  await t.time.run()
+  await chatCall(t.socket, codex('thread-2'), { kind: 'task', ask: 'Sign in to npm' })
+  await t.time.run()
+  assert.deepEqual(t.items('chat:chat-1'), ['Merge PR 12?'])
+  assert.deepEqual(t.items('chat:chat-2'), ['Sign in to npm'])
+  assert.deepEqual(t.saved().sessions['chat:chat-1'].chat, { sessionId: 'agent-1', workspaceId: 'ws-app', workspace: 'app' })
+  assert.equal(t.saved().sessions['chat:chat-2'].agent, 'codex')
+  assert.deepEqual(t.saved().terminals, {})
+  assert.deepEqual(notices(t), [{ title: '1 new question', body: 'Merge PR 12?' }, { title: '1 new task', body: 'Sign in to npm' }])
+  await t.end()
+})
+
+test('a bot, a subagent, a terminal thread and an unknown caller are refused, and nothing is written', async () => {
+  const known = { ...emptySession(100 * DAY), agent: 'codex' as const }
+  const t = await chatSetup({ state: { version: 3, terminals: { 'term-1': { sessionId: 'thread-t', paneKey: 'pane-1' } }, sessions: { 'thread-t': known }, paneLaunches: {},
+    panes: { 'pane-1': { agent: 'codex', threadId: 'thread-t', codexHome: '/codex', promptHookSeen: true } } } })
+  await t.worker.emit('agent.status.changed', inChat('chat-b', 'agent-b', { workspaceListId: BOT_HOME.id }))
+  t.rows.push(chatRow('agent-b'))
+  await t.time.run()
+  const before = JSON.stringify(t.saved())
+  const refused = async (caller: unknown) => {
+    const answer = chatCall(t.socket, caller, asks('Ship it?'))
+    // The socket is real and the clock is not: give the request time to arrive.
+    let done = false
+    void answer.then(() => (done = true))
+    while (!done) { await new Promise(r => setTimeout(r, 5)); await t.time.run() }
+    return answer
+  }
+  assert.deepEqual(await refused(claude('chat-b')), { text: REFUSALS.bot, refused: true })
+  assert.deepEqual(await refused(codex('thread-2', 'subagent')), { text: REFUSALS.subagent, refused: true })
+  assert.deepEqual(await refused(codex('thread-t')), { text: REFUSALS.terminal, refused: true })
+  const start = t.time.now()
+  assert.deepEqual(await refused(claude('nobody')), { text: REFUSALS.unknown, refused: true })
+  assert.equal(t.time.now() - start, TIMEOUT_MS - 2000, 'the wait leaves the client 2 s')
+  assert.deepEqual(await refused({ agent: 'gemini', id: 'chat-1' }), { error: 'bad request' })
+  assert.deepEqual(await refused('chat-1'), { error: 'bad request' })
+  assert.equal(JSON.stringify(t.saved()), before)
+  assert.deepEqual(notices(t), [])
+  await t.end()
+})
+
+test('two first calls of one chat make one session with two rows; a retry adds none', async () => {
+  const t = await chatSetup()
+  await Promise.all([chatCall(t.socket, claude('chat-1'), asks('Merge PR 12?')), chatCall(t.socket, claude('chat-1'), asks('Delete the branch?'))])
+  assert.match((await chatCall(t.socket, claude('chat-1'), asks('Merge PR 12?'))).text, /^Already open\./)
+  assert.deepEqual(Object.keys(t.saved().sessions), ['chat:chat-1'])
+  assert.deepEqual(t.items('chat:chat-1').sort(), ['Delete the branch?', 'Merge PR 12?'])
+  await t.end()
+})
+
+test('a chat record that cannot be saved is an error and leaves no row', async () => {
+  const t = await chatSetup({ rejects: v => JSON.stringify(v).includes('Merge PR 12') })
+  assert.deepEqual(await chatCall(t.socket, claude('chat-1'), asks('Merge PR 12?')), { error: 'failed' })
+  assert.deepEqual((await t.view()).sections, [])
+  assert.deepEqual(t.saved().sessions, {}, 'the undo takes the new session away too')
+  await t.end()
+
+  const dir = mkdtempSync(join(tmpdir(), 'oai-'))
+  const lost = await chatSetup({ store: (backup, log) => fileStore({ dir, backup, log }) })
+  await fileStore({ dir, backup: { get: async () => null, set: async () => undefined }, log: () => undefined }).get('state')
+  const answer = await chatCall(lost.socket, claude('chat-1'), asks('Merge PR 12?'))
+  assert.equal(answer.text, undefined, 'a worker that lost the state never says Recorded')
+  assert.deepEqual((await lost.view()).sections, [])
+  await lost.end()
+})
+
+test('after /clear a chat keeps its section, and closes a row from before', async () => {
+  const t = await chatSetup()
+  await chatCall(t.socket, claude('chat-1'), asks('Merge PR 12?'))
+  await t.worker.emit('agent.status.changed', inChat('chat-1', 'agent-1b', { receivedAt: 2 }))
+  t.rows[0] = chatRow('agent-1b')
+  assert.match((await chatCall(t.socket, claude('chat-1'), asks('Delete the branch?'))).text, /Open here: i1 "Merge PR 12\?", i2 "Delete the branch\?"\.$/)
+  assert.match((await chatCall(t.socket, claude('chat-1'), { id: 'i1', answer: 'Yes' }, 'close')).text, /^Closed\. .* Open here: i2 "Delete the branch\?"\.$/)
+  assert.deepEqual(Object.keys(t.saved().sessions), ['chat:chat-1'])
+  assert.deepEqual(t.items('chat:chat-1'), ['Delete the branch?'])
+  await t.end()
+})
+
+test('a close in a chat with no session makes none; a wrong id points to the list in the answer', async () => {
+  const t = await chatSetup()
+  assert.deepEqual(await chatCall(t.socket, claude('chat-1'), { id: 'i1', answer: 'Yes' }, 'close'), { text: 'Not closed: this chat has no open items.' })
+  assert.equal(t.saved()?.sessions['chat:chat-1'], undefined)
+  await chatCall(t.socket, claude('chat-1'), asks('Merge PR 12?'))
+  assert.equal((await chatCall(t.socket, claude('chat-1'), { id: 'i9', answer: 'Yes' }, 'close')).text,
+    'Not closed: no open item or finding has the id i9. Open here: i1 "Merge PR 12?".')
+  await t.end()
+})
+
+test('chat rows stay after the chat closes and after a restart, from any workspace, and count as the panel counts them', async () => {
+  const first = await chatSetup()
+  await chatCall(first.socket, claude('chat-1'), asks('Merge PR 12?'))
+  await chatCall(first.socket, codex('thread-2'), { kind: 'finding', finding_kind: 'issue', title: 'No backoff', detail: 'It retries at once.' })
+  first.rows.length = 0
+  await first.end()
+
+  // Orca lists no agent, and the workspace is gone.
+  const t = await setup({ state: first.saved(), list: [WS], agents: [] })
+  const view = await t.worker.request('inbox.view', undefined)
+  assert.deepEqual(view.sections.map(s => [s.sessionId, s.terminalId, s.title, s.waiting]).sort(), [
+    ['chat:chat-1', null, 'Claude chat · app', false],
+    ['chat:chat-2', null, 'Codex chat · app', false],
+  ])
+  assert.equal(view.untracked + view.others.length, 0)
+  const bar = t.host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
+  assert.deepEqual([bar.text, bar.tooltip], ['1', headline(needsOf(view, t.time.now()))])
+  await t.worker.request('inbox.snooze', { sessionId: 'chat:chat-1', id: 'i1', until: t.time.now() + DAY })
+  await t.time.run()
+  assert.equal((t.host.callsOf('statusBar.update').at(-1) as { visible: boolean }).visible, false, 'a snoozed chat row does not count')
+  await t.worker.deactivate()
+})
+
+test('after a rollback dropped the chat field, the rows show with a plain title, and the next event repairs it', async () => {
+  const t = await setup({ list: [APP], state: { version: 3, terminals: {}, panes: {}, paneLaunches: {}, sessions: { 'chat:chat-1': { ...emptySession(1), ledger: openLedger() } } } })
+  const titles = async () => (await t.worker.request('inbox.view', undefined)).sections.map(s => s.title)
+  assert.deepEqual(await titles(), ['Claude chat'])
+  await t.worker.emit('agent.status.changed', inChat('chat-1', 'agent-1'))
+  await t.time.run()
+  assert.deepEqual(await titles(), ['Claude chat · app'])
+  assert.deepEqual(t.saved().sessions['chat:chat-1'].chat, { sessionId: 'agent-1', workspaceId: 'ws-app', workspace: 'app' })
+  assert.equal(t.saved().sessions['chat:chat-1'].ledger.items.length, 1)
+  await t.worker.deactivate()
+})
+
+test('after a restart a saved chat records before its first event', async () => {
+  const first = await chatSetup()
+  await chatCall(first.socket, codex('thread-2'), asks('Merge PR 12?'))
+  await first.end()
+  const socket = newSocket()
+  const t = await setup({ socket, state: first.saved(), list: [APP], agents: [chatRow('thread-2', { agent: 'codex' })] })
+  assert.match((await chatCall(socket, codex('thread-2'), asks('Delete the branch?'))).text, /^Recorded\./)
+  assert.equal(t.saved().sessions['chat:chat-2'].ledger.items.length, 2)
+  await t.close()
+  await t.worker.deactivate()
+})
+
+test('a listed chat marks its section as waiting and shows once; a quiet chat with no rows shows nowhere', async () => {
+  const t = await chatSetup()
+  assert.deepEqual([(await t.view()).others, (await t.view()).untracked], [[], 0], 'no note for a chat, Codex too')
+  t.rows[1] = chatRow('thread-2', { agent: 'codex', state: 'waiting' })
+  assert.equal((await t.view()).others.length, 1, 'a waiting chat with no rows still shows')
+  await chatCall(t.socket, codex('thread-2'), asks('Merge PR 12?'))
+  await t.time.run()
+  const view = await t.view()
+  assert.deepEqual([view.others, view.sections.map(s => s.waiting)], [[], [true]])
+  assert.equal((t.host.callsOf('statusBar.update').at(-1) as { tooltip: string }).tooltip, headline(needsOf(view, t.time.now())))
+  assert.equal(headline(needsOf(view, t.time.now())), '1 agent needs you · 1 question')
+  await t.end()
+})
+
+test('mute stops the notice of a chat row', async () => {
+  const t = await chatSetup({ storage: { muted: true } })
+  await chatCall(t.socket, claude('chat-1'), asks('Merge PR 12?'))
+  await t.time.run()
+  assert.deepEqual(notices(t), [])
+  await t.end()
+})
+
+test('Done and Dismiss close a chat row and send nothing; any other press and a hand-off are refused; the empty section goes', async () => {
+  const t = await chatSetup()
+  await chatCall(t.socket, claude('chat-1'), asks('Merge PR 12?'))
+  await chatCall(t.socket, claude('chat-1'), { kind: 'finding', finding_kind: 'issue', title: 'No backoff', detail: 'It retries at once.' })
+  const press = (id: string, action: string, over = {}) => t.worker.request('inbox.press', { terminalId: '', sessionId: 'chat:chat-1', drawn: '', id, action, ...over } as never)
+  const [{ questions: [q], findings: { issues: [f] } }] = (await t.view()).sections
+  for (const [id, action] of [[q.id, 'explain'], [f.id, 'fix'], [f.id, 'issue']]) assert.deepEqual(await press(id, action), { ok: false, refused: 'invalid' })
+  assert.deepEqual(await press(q.id, 'answer', { answer: 'Yes' }), { ok: false, refused: 'invalid' })
+  assert.equal((await t.worker.request('inbox.handoff', { sessionId: 'chat:chat-1', id: f.id })).ok, false)
+  assert.deepEqual(t.saved().sessions['chat:chat-1'].presses, {}, 'no held label')
+  assert.deepEqual(await press(q.id, 'done'), { ok: true, label: null })
+  assert.deepEqual(await press(f.id, 'dismiss'), { ok: true, label: null })
+  assert.deepEqual((await t.view()).sections, [])
+  assert.equal(t.host.callsOf('terminal.sendText').length + t.orcaRuns.length, 0)
+  await t.end()
+})
+
+test("a chat's server finds the scripts and the socket path, and an old worker that closes leaves them to the new one", async () => {
+  const socket = newSocket()
+  const old = await chatSetup({ socket })
+  const file = join(dirname(socket), '.orca-agent-inbox', 'socket-path')
+  const next = await chatSetup({ socket })
+  await old.end()
+  assert.equal(readFileSync(file, 'utf8'), socket)
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+  assert.equal(statSync(dirname(file)).mode & 0o777, 0o700)
+  for (const name of ['mcp-server.mjs', 'ask.mjs', 'tools.json'])
+    assert.equal(readFileSync(join(dirname(file), 'bin', name), 'utf8'), readFileSync(join(dirname(binPaths().mcpServer), name), 'utf8'))
+  assert.deepEqual(readdirSync(dirname(file)).sort(), ['bin', 'socket-path'], 'no temp file is left')
+  // The server as the manifest starts it, with this folder as the user's home.
+  const { command, args } = JSON.parse(readFileSync(join(dirname(binPaths().mcpServer), '..', 'orca-plugin.json'), 'utf8')).contributes.mcpServers[0]
+  const server = spawn(command, args, { env: { PATH: '/usr/bin:/bin', HOME: dirname(socket), ORCA_STRUCTURED_SESSION: '1', ORCA_AGENT_SESSION_ID: 'chat-1' }, timeout: 5000 })
+  server.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'record', arguments: asks('Merge PR 12?') } })}\n`)
+  const [line] = await once(server.stdout, 'data')
+  server.kill()
+  assert.match(JSON.parse(String(line)).result.content[0].text, /^Recorded\./)
+  assert.deepEqual(next.items('chat:chat-1'), ['Merge PR 12?'])
+  await next.end()
+  assert.equal(existsSync(file), true)
+})
+
+test('a chat call that waited 3 s for the worker to start writes nothing, then or later', async () => {
+  const socket = newSocket()
+  let listed: (r: OrcaReply) => void = () => {}
+  const slow = new Promise<OrcaReply>(r => (listed = r))
+  const time = fakeClock(100 * DAY)
+  const host = mockHost({ storage: {}, results: { 'workspace.list': { workspaces: [APP], truncated: false }, 'agents.list': { agents: [chatRow('agent-1')] }, 'statusBar.update': { ok: true } } })
+  let made: ReturnType<typeof createWorker> | null = null
+  const deps: WorkerDeps = {
+    clock: time.clock, home: HOME, tools: { socketPath: socket, ...binPaths() }, copy: async () => undefined,
+    orca: async args => (args[0] === 'terminal' ? slow : { kind: 'ok', result: { bots: [] } }),
+    model: async () => ({ ok: false, reason: 'unavailable', detail: '' }) as ModelResult, listDirs: async () => [], readFile: async () => null, readFrom: async () => null,
+  }
+  const worker = await mountWorker({ default: (orca: Parameters<typeof createWorker>[0]) => (made = createWorker(orca, deps)) }, { host })
+  openSockets.push(() => made?.close())
+  await made!.listening
+  await worker.emit('agent.status.changed', inChat('chat-1', 'agent-1'))
+  let answer: unknown
+  void chatCall(socket, claude('chat-1'), asks('Merge PR 12?')).then(a => (answer = a))
+  while (!answer) { await new Promise(r => setTimeout(r, 5)); await time.run(100 * DAY + 3000) }
+  assert.deepEqual(answer, { text: REFUSALS.unknown, refused: true })
+  listed({ kind: 'ok', result: { terminals: [], truncated: false } })
+  await time.run()
+  assert.equal((host.data() as { storage: Record<string, CurrentState> }).storage.state?.sessions['chat:chat-1'], undefined)
+  await made!.close()
+  await worker.deactivate()
+})
+
+test('the first record of a chat is one save, with its session and its row', async () => {
+  const saves: string[][] = []
+  const t = await chatSetup({ rejects: v => {
+    const sessions = (v as CurrentState).sessions
+    if (sessions) saves.push(Object.values(sessions).flatMap(s => s.ledger.items.map(i => i.ask)))
+    return false
+  } })
+  await chatCall(t.socket, claude('chat-1'), asks('Merge PR 12?'))
+  assert.deepEqual(saves, [['Merge PR 12?']])
+  await t.end()
+})
+
+/** `n` saved chats, the newest first, each with one question. */
+const manyChats = (n: number, rows = 1): State => ({ version: 3, terminals: {}, panes: {}, paneLaunches: {}, sessions: Object.fromEntries(Array.from({ length: n }, (_, c) => [`chat:c${c}`, {
+  ...emptySession(100 * DAY - c), chat: { sessionId: `s${c}`, workspaceId: APP.id, workspace: `w${c}` },
+  ledger: { ...EMPTY, items: Array.from({ length: rows }, (_, i) => ({ id: `i${i}`, kind: 'question' as const, label: null, ask: `Ask ${i}?`, options: ['Yes'], rec: null, helps: [], turn: 0, at: 1, from: 'record' as const, path: null })) },
+}])) })
+
+test('of many chats the view holds the newest ones and says how many more; each count stays complete', async () => {
+  const waiting = { ...chatRow('s400'), state: 'waiting' }
+  const t = await setup({ state: manyChats(501), agents: [waiting] })
+  const view = await t.worker.request('inbox.view', undefined)
+  assert.deepEqual(view.sections.map(s => s.sessionId), Array.from({ length: 10 }, (_, c) => `chat:c${c}`))
+  assert.deepEqual(view.moreChats, { chats: 491, agents: 1, questions: 491, tasks: 0, wakeAt: null })
+  assert.equal(headline(needsOf(view, t.time.now())), '1 agent needs you · 501 questions')
+  assert.equal((t.host.callsOf('statusBar.update').at(-1) as { text: string }).text, '502')
+  await t.worker.deactivate()
+
+  // 20 rows each: two chats hold 40 rows, and a third would pass 50.
+  const long = await setup({ state: manyChats(4, 20) })
+  const cut = await long.worker.request('inbox.view', undefined)
+  assert.deepEqual([cut.sections.length, cut.moreChats?.chats, cut.moreChats?.questions], [2, 2, 40])
+  await long.worker.deactivate()
+})
+
+test('a chat whose rows are all snoozed takes no place, and the view says when it comes back', async () => {
+  const t = await setup({ state: manyChats(11) })
+  const until = t.time.now() + DAY
+  await t.worker.request('inbox.snooze', { sessionId: 'chat:c0', id: 'i0', until })
+  const view = await t.worker.request('inbox.view', undefined)
+  assert.deepEqual(view.sections.map(s => s.sessionId), Array.from({ length: 10 }, (_, c) => `chat:c${c + 1}`))
+  assert.deepEqual(view.moreChats, { chats: 0, agents: 0, questions: 0, tasks: 0, wakeAt: until })
+  assert.equal(headline(needsOf(view, t.time.now())), '10 questions')
+  await t.worker.deactivate()
 })

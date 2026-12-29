@@ -5,9 +5,9 @@ Parts of this plugin are copied from the inbox repo, `github.com/anthony-fp/inbo
 | File here | Copied from | Changes |
 |---|---|---|
 | `src/core/ledger.ts` | `hooks/ledger.ts` | Import paths only |
-| `src/core/model-text.ts` | `hooks/model-text.ts` | Import paths, and a new `ORCA` host |
+| `src/core/model-text.ts` | `hooks/model-text.ts` | Import paths, a new `ORCA` host, and `listsInAnswers` on `Host` for Orca chats |
 | `src/core/text.ts` | `hooks/text.ts` | None |
-| `src/core/tools.ts` | `hooks/tools.ts` | Import paths only |
+| `src/core/tools.ts` | `hooks/tools.ts` | Import paths, tool annotations, and a shorter "Not closed" text for Orca chats |
 | `src/core/plan.ts` | `hooks/plan.ts` | Import paths only |
 | `src/core/tones.ts` | `hooks/tones.ts` | Only the `ToneName` type, which `plan.ts` uses |
 | `src/core/types.ts` | `types/index.d.ts` | Only the types the files above use |

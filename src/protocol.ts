@@ -2,11 +2,13 @@
 import type { NowGroups } from './core/now'
 import type { PlanView } from './core/plan'
 import type { BotsView } from './bots'
+import type { MoreChats } from './needs'
 import type { LabelledFindings, LabelledRow, PressInput, PressOutcome, RowLabel } from './presses'
 
-/** One tracked agent in the focused workspace. */
+/** One tracked agent in the focused workspace, or an Orca chat with an open row, in any workspace. */
 export type InboxSection = {
-  terminalId: string
+  /** Null for a chat: its rows have only Copy, Snooze, Done and Dismiss. */
+  terminalId: string | null
   sessionId: string
   title: string
   /** Codex shares the rows and presses; an absent value is Claude Code. */
@@ -74,6 +76,8 @@ export type HandoffOutcome = { ok: true; label: RowLabel } | { ok: false; error:
 
 export type InboxView = {
   sections: InboxSection[]
+  /** Orca chats that are not in `sections`, because all their rows are snoozed or the panel has no room. None: absent. */
+  moreChats?: MoreChats
   /** Agents without a tracked section, drawn under their own titles. They count in no other field. */
   others: OtherAgent[]
   /** Claude Code agents in the focused workspace the plugin did not see launch. One that waits is in `others` instead. */

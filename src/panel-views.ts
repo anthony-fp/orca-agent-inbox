@@ -11,7 +11,7 @@ const NO_FINDINGS: LabelledFindings = { issues: [], opportunities: [], closed: {
 
 export function section(
   n: number,
-  rows: Partial<Pick<InboxSection, 'questions' | 'tasks' | 'closed' | 'findings' | 'plan' | 'planError' | 'goal' | 'tools' | 'agent' | 'trustHook' | 'snoozed' | 'waiting'>> = {},
+  rows: Partial<Pick<InboxSection, 'terminalId' | 'title' | 'questions' | 'tasks' | 'closed' | 'findings' | 'plan' | 'planError' | 'goal' | 'tools' | 'agent' | 'trustHook' | 'snoozed' | 'waiting'>> = {},
 ): InboxSection {
   return {
     terminalId: `terminal-${n}`,
@@ -268,6 +268,30 @@ export const WAITING: InboxView = {
   bots: NO_BOTS,
 }
 
+/** Two chats: a waiting Codex chat with a question, and a Claude chat with a task and a finding. */
+export const CHATS: InboxView = {
+  sections: [
+    section(1, {
+      terminalId: null,
+      title: 'Codex chat · app',
+      agent: 'codex',
+      waiting: true,
+      questions: [row('i1', 'Keep the cache?', { options: ['Yes', 'No'], rec: 'No', path: 'src/cache.ts' })],
+    }),
+    section(2, {
+      terminalId: null,
+      title: 'Claude chat · site',
+      tasks: [row('i1', 'Sign in to npm', { helps: [{ kind: 'terminal', command: 'npm login', name: null }, { kind: 'link', url: 'https://npmjs.com/login', name: 'npm' }] })],
+      findings: { ...NO_FINDINGS, issues: [finding('i2', 'issue', 'The retry loop never backs off', { path: 'src/fetch.ts' })] },
+    }),
+  ],
+  others: [],
+  untracked: 0,
+  unread: 0,
+  muted: false,
+  bots: NO_BOTS,
+}
+
 /** Every row kind with a file, under a goal line: each row has Open and Snooze, the task and the finding have Hand off. */
 export const ROW_BUTTONS: InboxView = {
   sections: [
@@ -335,4 +359,27 @@ export const BOTS_FULL: InboxView = {
       0,
     ),
   },
+}
+
+/** The most the worker sends of the chats: ten of them and 50 rows, each row and closed list at its largest, and more left out. */
+export const CHATS_FULL: InboxView = {
+  sections: Array.from({ length: 10 }, (_, n) => {
+    const closed = { shown: Array.from({ length: 3 }, (_, c) => ({ id: `c${c}`, mark: '✓', text: 'An old row '.repeat(18), age: '2h', outcome: 'done' })), total: 9 }
+    const helps = Array.from({ length: 3 }, (): Help => ({ kind: 'terminal', command: 'x'.repeat(4000), name: null }))
+    return section(n, {
+      terminalId: null,
+      title: `Claude chat · workspace-${n}`,
+      waiting: true,
+      questions: [1, 2, 3].map(q => row(`q${q}`, 'A long question '.repeat(12), { options: Array.from({ length: 8 }, (_, o) => `${o} ${'option '.repeat(8)}`) })),
+      tasks: [row('t1', 'A long task '.repeat(16), { helps })],
+      closed: { questions: closed, tasks: closed },
+      findings: { issues: [finding('f1', 'issue', 'A long title '.repeat(9), { path: 'src/fetch.ts' })], opportunities: [], closed: { issues: closed, opportunities: closed } },
+    })
+  }),
+  others: [],
+  untracked: 0,
+  unread: 0,
+  muted: false,
+  bots: BOTS_FULL.bots,
+  moreChats: { chats: 491, agents: 0, questions: 491, tasks: 0, wakeAt: null },
 }

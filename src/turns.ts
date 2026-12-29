@@ -509,21 +509,23 @@ export function createTracker(deps: TrackerDeps) {
      * of this session, whose own save carries this one, came in between. The undo is saved again: a save of another
      * session made before the failure holds the change, and this write lands after it. The edit rejects once the undo
      * write settles. When the undo write fails too, or no undo runs (a later change or a gone session), storage may
-     * hold the change, and the error carries `maybeSaved`.
+     * hold the change, and the error carries `maybeSaved`. With `create`, a session new to the state starts empty, in the
+     * same save as the change; the undo removes it.
      */
-    edit(sessionId: string, change: (s: SessionState) => SessionState, opts: { undoOnFail?: boolean } = {}): Promise<void> {
-      if (!state.sessions[sessionId]) return Promise.resolve()
+    edit(sessionId: string, change: (s: SessionState) => SessionState, opts: { undoOnFail?: boolean; create?: boolean } = {}): Promise<void> {
+      if (!state.sessions[sessionId] && !opts.create) return Promise.resolve()
       // save() resolves without a write here, and this caller reports the result.
       if (readOnly && opts.undoOnFail) return Promise.reject(new Error('turns: the stored state is of a newer version, so nothing is saved'))
-      const before = state.sessions[sessionId]
-      update(sessionId, cur => ({ ...change(cur), touchedAt: clock.now() }))
+      const before: SessionState | undefined = state.sessions[sessionId]
+      update(sessionId, (cur = emptySession(clock.now())) => ({ ...change(cur), touchedAt: clock.now() }))
       const written = save()
       if (!opts.undoOnFail) return written
       const mine = edits.get(sessionId)
       const maybeSaved = (e: unknown) => Object.assign(e instanceof Error ? e : new Error(String(e)), { maybeSaved: true })
       return written.catch(async e => {
         if (!state.sessions[sessionId] || edits.get(sessionId) !== mine) throw maybeSaved(e)
-        update(sessionId, () => before)
+        if (before) update(sessionId, () => before)
+        else state = without(state, new Set([sessionId]))
         // save() logs its own failure.
         await save().catch(() => { throw maybeSaved(e) })
         throw e

@@ -269,6 +269,8 @@ export type Host = {
   closeTool: string
   /** The first paragraph of `guidanceText`: what the inbox shows the person, and where. */
   intro: string
+  /** The tools' answers list the open rows, because no text beside a prompt does. */
+  listsInAnswers?: true
 }
 
 export const CLAUDE_CODE: Host = {

@@ -3,7 +3,7 @@ import { assert, mockHost, mount, test } from 'orca/testing'
 import { mock } from 'node:test'
 import * as panel from './panel'
 import { parsePlan } from './core/plan'
-import { BOTS, BOTS_FAILED, BOTS_FULL, CLOSED_FINDINGS, CODEX_ONLY, EMPTY_VIEW, FINDINGS, MANY_OPTIONS, MIXED, NO_BOTS, ONE_AGENT, PLAN, STEPS, THREE_AGENTS, WAITING, bot, row, section } from './panel-views'
+import { BOTS, BOTS_FAILED, BOTS_FULL, CHATS, CHATS_FULL, CLOSED_FINDINGS, CODEX_ONLY, EMPTY_VIEW, FINDINGS, MANY_OPTIONS, MIXED, NO_BOTS, ONE_AGENT, PLAN, STEPS, THREE_AGENTS, WAITING, bot, row, section } from './panel-views'
 import type { CopyOutcome, InboxView } from './protocol'
 import type { PressInput, PressOutcome } from './presses'
 
@@ -328,9 +328,9 @@ test('footer: counts agents not tracked and turns not read', async () => {
   await clean(three)
 })
 
-const CHAT_UI_NOTE = "Agents started from Orca's chat UI can't be tracked. Start Claude Code or Codex in a terminal tab instead."
+const CHAT_UI_NOTE = 'Chats show here when they record something.'
 
-test('footer: the chat UI note shows only when an agent is not tracked', async () => {
+test('footer: the chat note shows only when an agent is not tracked', async () => {
   const shown = await open({ ...ONE_AGENT, untracked: 1, unread: 0 })
   assert.ok(shown.find({ text: CHAT_UI_NOTE }))
   await clean(shown)
@@ -967,4 +967,44 @@ test('Open chat sends the bot and the chat; a failed open shows its reason, whic
   assert.equal(view.find({ text: /^Not opened/ }), null)
   assert.deepEqual(asked, Array(2).fill({ botId: 'b1', chatId: 'chat-i1' }))
   await clean(view)
+})
+
+test('a chat row has only Copy, Snooze, Done and Dismiss; its options and steps are text, and Copy holds the options', async () => {
+  const copied: string[] = []
+  const inputs: PressInput[] = []
+  const snoozes: string[] = []
+  const host = mockHost({ requests: {
+    'inbox.view': () => CHATS,
+    'inbox.snooze': ({ sessionId, id }: { sessionId: string; id: string }) => (snoozes.push(`${sessionId}:${id}`), { ok: true }),
+    'inbox.copy': ({ text }: { text: string }): CopyOutcome => (copied.push(text), { ok: true }),
+    'inbox.press': (input: PressInput): PressOutcome => (inputs.push(input), { ok: true, label: null }),
+  } })
+  const view = await mount(panel, { host })
+  assert.deepEqual(texts(view, 'Heading'), ['Codex chat · app', 'Claude chat · site'])
+  assert.deepEqual(buttons(view), ['Copy', 'Snooze', 'Done', 'Dismiss', 'Copy', 'Snooze', 'Done', 'Dismiss', 'Copy', 'Snooze', 'Dismiss'])
+  assert.ok(view.find({ text: '1 agent needs you · 1 question · 1 task' }))
+  assert.ok(view.find({ text: 'Waiting for you in its chat' }))
+  for (const text of ['• No (recommended)', '• Yes', '• npm login', '• https://npmjs.com/login', 'Relevant file: fetch.ts']) assert.ok(view.find({ text }), text)
+  const [question, task] = view.findAll({ type: 'Button', text: 'Copy' })
+  await view.press(question!)
+  await view.press(task!)
+  assert.deepEqual(copied, ['**Keep the cache?**\n\n• No (recommended)\n• Yes\n\nFile: `src/cache.ts`', 'npm login'])
+  await view.press(view.findAll({ type: 'Button', text: 'Done' })[1]!)
+  assert.deepEqual(inputs.map(i => [i.sessionId, i.id, i.action]), [['session-2', 'i1', 'done']])
+  for (const [n] of [[0], [2]]) {
+    await view.press(view.findAll({ type: 'Button', text: 'Snooze' })[n]!)
+    await view.press({ type: 'Button', text: '1 hour' })
+  }
+  assert.deepEqual(snoozes, ['session-1:i1', 'session-2:i2'])
+  await clean(view)
+})
+
+test('chats that are left out show as one line, and count in the first line', async () => {
+  const view = await open(CHATS_FULL)
+  assert.ok(view.find({ text: '491 more chats have open rows. They show here when you close some of these.' }))
+  assert.ok(view.find({ text: '10 agents need you · 521 questions · 10 tasks' }))
+  await clean(view)
+  const none = await open({ ...CHATS, moreChats: { chats: 0, agents: 0, questions: 0, tasks: 0, wakeAt: null } })
+  assert.equal(none.find({ text: /more chat/ }), null)
+  await clean(none)
 })

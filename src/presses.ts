@@ -9,7 +9,7 @@
 import { closeFinding, closeItem } from './core/ledger'
 import { findingRows, fixLabel, nowRows, stepsOf, type FindingGroups, type FindingRow, type NowGroups, type NowRow } from './core/now'
 import type { Finding, Item, Ledger } from './core/types'
-import type { Handoff, PressLabel, SessionState, State } from './state'
+import { chatIdOf, type Handoff, type PressLabel, type SessionState, type State } from './state'
 import { codexPromptAfter } from './core/codex-transcript'
 import { promptAfter } from './transcript'
 import type { Clock } from './turns'
@@ -354,7 +354,8 @@ export function createPresses(deps: PressDeps) {
         return { ok: true, label: null }
       }
 
-      if (!sendOf(before.ledger, p)) return { ok: false, refused: 'invalid' }
+      // Orca can give a chat's message to a newer conversation, so nothing is sent to one.
+      if (chatIdOf(p.sessionId) !== null || !sendOf(before.ledger, p)) return { ok: false, refused: 'invalid' }
       // Where the answer's prompt will start. Read before the check, so nothing waits between the check and the send.
       const bytes = await deps.read(p.sessionId)
 

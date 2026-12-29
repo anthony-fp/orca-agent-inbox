@@ -4,17 +4,18 @@
 // The worker is the only writer. A tool call is applied at once, through the tracker's `edit`, so it lands in the
 // same ordered saves as the model runs, and is stamped with the session's active turn.
 import { randomBytes } from 'node:crypto'
-import { lstatSync, unlinkSync } from 'node:fs'
+import { existsSync, lstatSync, unlinkSync } from 'node:fs'
 import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:net'
 import { tmpdir, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { ORCA, ORCA_CODEX, promptNotes } from './core/model-text'
+import type { Caller, Chat } from './chats'
+import { ORCA, ORCA_CODEX, promptNotes, type Host } from './core/model-text'
 import { recordClose, recordItem } from './core/tools'
 import { addedIds } from './notices'
-import { isObject, type SessionState, type State } from './state'
+import { chatKey, isObject, type SessionState, type State } from './state'
 
 /** macOS limits a unix socket path to 104 bytes, the last for the end mark. */
 const MAX_PATH = 103
@@ -36,6 +37,52 @@ export function binPaths(): { mcpServer: string; promptHook: string } {
   return { mcpServer: join(root, 'bin', 'mcp-server.mjs'), promptHook: join(root, 'bin', 'prompt-hook.mjs') }
 }
 
+/** Writes the file under a name of its own, then renames it: a reader gets the old bytes or the new ones, never a part. */
+async function replaceFile(path: string, data: string | Buffer): Promise<void> {
+  const temp = `${path}.${randomBytes(6).toString('hex')}.tmp`
+  try {
+    await writeFile(temp, data, { mode: 0o600 })
+    await rename(temp, path)
+  } catch (e) {
+    await unlink(temp).catch(() => undefined)
+    throw e
+  }
+}
+
+/**
+ * A program that runs a Node script when ELECTRON_RUN_AS_NODE is set: Orca's main program, as its own `orca` CLI uses it,
+ * else the program this worker runs on. Orca may run a worker on a compiled Bun runtime, which runs no script: then ''.
+ */
+export function scriptRuntime(at = { execPath: process.execPath, isBun: 'bun' in process.versions, exists: existsSync }): string {
+  const app = /^(.*?\.app)\/Contents\//.exec(at.execPath)?.[1]
+  const main = app && `${app}/Contents/MacOS/Orca`
+  return main && at.exists(main) ? main : at.isBun ? '' : at.execPath
+}
+
+/** Starts the chats' server. A chat's PATH may hold no node, as when only the user's shell adds it. */
+const launcher = (runtime: string) => `#!/bin/sh
+# The Agent Inbox worker writes this file at each start.
+runtime='${runtime.replaceAll("'", `'\\''`)}'
+server="\${0%/*}/mcp-server.mjs"
+unset NODE_OPTIONS
+if [ -x "$runtime" ]; then
+  export ELECTRON_RUN_AS_NODE=1
+  exec "$runtime" "$server" --chat
+fi
+PATH="$PATH:/usr/local/bin:/opt/homebrew/bin" exec node "$server" --chat
+`
+
+/**
+ * What the `agent-inbox` server of Orca's chats needs: the scripts and a launcher in `bin` beside `file`, and in `file` the worker's
+ * socket. The manifest cannot name the plugin's folder, so both are at a fixed path. No worker removes them: they serve
+ * the next worker too, and each writes the same socket path.
+ */
+export async function writeChatFiles(file: string, socket: string, source: string, runtime = scriptRuntime()): Promise<void> {
+  await stableBinPaths(file, source)
+  await replaceFile(join(dirname(file), 'bin', 'agent-inbox.sh'), launcher(runtime))
+  await replaceFile(file, socket)
+}
+
 /** Keep launch scripts at a path that survives replacement of the installed plugin. */
 export async function stableBinPaths(path: string, source = dirname(binPaths().mcpServer)): Promise<ReturnType<typeof binPaths>> {
   const dir = dirname(path)
@@ -46,17 +93,8 @@ export async function stableBinPaths(path: string, source = dirname(binPaths().m
     if (!info.isDirectory() || (process.getuid && info.uid !== process.getuid())) throw new Error(`${folder} is not a folder this user owns`)
     await chmod(folder, 0o700)
   }
-  for (const name of ['ask.mjs', 'tools.json', 'codex-notify.mjs', 'mcp-server.mjs', 'prompt-hook.mjs']) {
-    const target = join(bin, name)
-    const temp = join(bin, `${name}.${randomBytes(6).toString('hex')}.tmp`)
-    try {
-      await writeFile(temp, await readFile(join(source, name)), { mode: 0o600 })
-      await rename(temp, target)
-    } catch (e) {
-      await unlink(temp).catch(() => undefined)
-      throw e
-    }
-  }
+  for (const name of ['ask.mjs', 'tools.json', 'codex-notify.mjs', 'mcp-server.mjs', 'prompt-hook.mjs'])
+    await replaceFile(join(bin, name), await readFile(join(source, name)))
   return { mcpServer: join(bin, 'mcp-server.mjs'), promptHook: join(bin, 'prompt-hook.mjs') }
 }
 
@@ -64,22 +102,25 @@ export type Request =
   | { type: 'prompt-start'; sessionId: string; cwd?: string; terminalId?: string; launchSession?: string; transcript?: string }
   | { type: 'inbox-text'; sessionId: string; prompt?: string; cwd?: string }
   | { type: 'record' | 'close'; sessionId: string; args: Record<string, unknown> }
+  | { type: 'record' | 'close'; caller: Caller; args: Record<string, unknown> }
   | { type: 'codex-turn'; payload: { paneKey: string; codexHome: string; threadId: string; turnId: string; type: string } }
 
 /**
  * `text` is the answer the client prints or returns; `error` means it was not saved; `maybeSaved` means it may have been
- * saved, as on a timeout.
+ * saved, as on a timeout. `refused` marks a text that says why a chat's call was not taken: the tool gives it as an error.
  */
-export type Answer = { text: string } | { error: string } | { maybeSaved: true }
+export type Answer = { text: string; refused?: true } | { error: string } | { maybeSaved: true }
 
 export type AnswerDeps = {
   state(): State
-  edit(sessionId: string, change: (s: SessionState) => SessionState, opts?: { undoOnFail?: boolean }): Promise<void>
+  edit(sessionId: string, change: (s: SessionState) => SessionState, opts?: { undoOnFail?: boolean; create?: boolean }): Promise<void>
   now(): number
   /** The questions and tasks a record call added, once its own save succeeded. */
   added?(sessionId: string, ids: string[]): void
   /** The plan note for a session (planNote), read from its plan file now; null when its folder is not known. */
   planNote(sessionId: string): Promise<string | null>
+  /** The chat a call comes from, or why it is refused (src/chats.ts). */
+  identify?(caller: Caller): Promise<Chat | { error: string }>
   /** Maps the prompt hook's terminal to a session that has none yet. */
   bind?(terminalId: string, sessionId: string, paneKey?: string): Promise<void>
   /**
@@ -105,10 +146,22 @@ export function activeTurn(s: SessionState): number {
 
 const TYPES = ['prompt-start', 'inbox-text', 'record', 'close', 'codex-turn']
 
+/** The caller of a chat's request, or null when it is not one. */
+function callerOf(raw: unknown): Caller | null {
+  if (!isObject(raw) || (raw.agent !== 'claude' && raw.agent !== 'codex') || typeof raw.id !== 'string' || !raw.id) return null
+  return { agent: raw.agent, id: raw.id, ...(typeof raw.source === 'string' ? { source: raw.source } : {}) }
+}
+
+/** The open rows with their ids. A chat has no prompt hook, so this is where its agent learns them. */
+function openHere({ ledger }: SessionState): string {
+  const rows = [...ledger.items.map(i => `${i.id} "${i.ask}"`), ...ledger.findings.map(f => `${f.id} "${f.title}"`)]
+  return `Open here: ${rows.join(', ') || 'none'}.`
+}
+
 /** Answers one request. */
 export function createAnswerer(deps: AnswerDeps): (request: unknown) => Promise<Answer> {
   /** Runs `change` on the session and saves it; null when the session is gone. */
-  async function apply<T>(sessionId: string, change: (s: SessionState) => { session: SessionState; out: T }, opts?: { undoOnFail?: boolean }): Promise<T | null> {
+  async function apply<T>(sessionId: string, change: (s: SessionState) => { session: SessionState; out: T }, opts?: { undoOnFail?: boolean; create?: boolean }): Promise<T | null> {
     let out: T | null = null
     await deps.edit(sessionId, s => {
       const r = change(s)
@@ -118,9 +171,42 @@ export function createAnswerer(deps: AnswerDeps): (request: unknown) => Promise<
     return out
   }
 
+  /** Runs a tool on the session and saves it. Null when the session is gone. With `more`, the same save sets that too, and starts a session that is new. */
+  async function callTool(host: Host, sessionId: string, type: 'record' | 'close', rawArgs: unknown, more?: Partial<SessionState>): Promise<string | null> {
+    const run = type === 'record' ? recordItem : recordClose
+    const args = isObject(rawArgs) ? rawArgs : {}
+    // The agent hears "failed" and may call again: an unsaved item must not stay, or the retry makes a second one.
+    let ids: string[] = []
+    const result = await apply(sessionId, s => {
+      // The tool stamps with ledger.turn, so it reads the active turn; the ledger keeps the transcript's count.
+      const r = run(host, { ...s.ledger, turn: activeTurn(s) }, args, deps.now())
+      ids = addedIds(s.ledger, r.ledger)
+      return { session: { ...s, ...more, ledger: { ...r.ledger, turn: s.ledger.turn } }, out: r.result }
+    }, { undoOnFail: true, create: more !== undefined })
+    if (ids.length > 0) deps.added?.(sessionId, ids)
+    return result
+  }
+
+  /** A chat's `record` or `close`. A refusal writes nothing. Nothing waits between `identify` and the edit. */
+  async function chatCall(type: 'record' | 'close', caller: Caller, args: unknown): Promise<Answer> {
+    const chat = await deps.identify?.(caller)
+    if (!chat) return { error: 'bad request' }
+    if ('error' in chat) return { text: chat.error, refused: true }
+    const { chatId, ...saved } = chat
+    const key = chatKey(chatId)
+    if (type === 'close' && !deps.state().sessions[key]) return { text: 'Not closed: this chat has no open items.' }
+    const host = { ...(caller.agent === 'codex' ? ORCA_CODEX : ORCA), listsInAnswers: true as const }
+    const result = await callTool(host, key, type, args, { agent: caller.agent, chat: saved })
+    return result === null ? { error: 'unknown session' } : { text: `${result} ${openHere(deps.state().sessions[key])}` }
+  }
+
   return async request => {
     if (!isObject(request) || !TYPES.includes(request.type as string))
       return { error: 'bad request' }
+    if (request.caller !== undefined) {
+      const caller = callerOf(request.caller)
+      return caller && (request.type === 'record' || request.type === 'close') ? chatCall(request.type, caller, request.args) : { error: 'bad request' }
+    }
     const paneKey = typeof request.paneKey === 'string' ? request.paneKey : ''
     const codexHome = typeof request.codexHome === 'string' ? request.codexHome : ''
     if (request.type === 'codex-turn') {
@@ -169,17 +255,7 @@ export function createAnswerer(deps: AnswerDeps): (request: unknown) => Promise<
     }
 
     if (request.type === 'record' || request.type === 'close') {
-      const run = request.type === 'record' ? recordItem : recordClose
-      const args = isObject(request.args) ? request.args : {}
-      // The agent hears "failed" and may call again: an unsaved item must not stay, or the retry makes a second one.
-      let ids: string[] = []
-      const result = await apply(sessionId, s => {
-        // The tool stamps with ledger.turn, so it reads the active turn; the ledger keeps the transcript's count.
-        const r = run(host, { ...s.ledger, turn: activeTurn(s) }, args, deps.now())
-        ids = addedIds(s.ledger, r.ledger)
-        return { session: { ...s, ledger: { ...r.ledger, turn: s.ledger.turn } }, out: r.result }
-      }, { undoOnFail: true })
-      if (ids.length > 0) deps.added?.(sessionId, ids)
+      const result = await callTool(host, sessionId, request.type, request.args)
       return result === null ? { error: 'unknown session' } : { text: result }
     }
 

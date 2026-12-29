@@ -226,3 +226,29 @@ Not run yet. It runs after the plugin is installed. The dev plugin already runs 
 | The 2026-11-19 failure is gone: a `record` with the state over 262144 bytes says "Recorded." | Not run. The live state is 192 KB, under 262144 bytes, and it was not padded. Covered by the unit test `a state over 262144 bytes saves and loads` (`src/file-store.test.ts:65`). Since the move, the log shows no `value exceeds` line. |
 | `~/.orca-agent-inbox/state.json.from` exists after the first start | Pass (2026-11-19). Mode 0600, written 10:34:30. It held `08ee41fa…`, the same as the sha256 of the `state` key in `storage.json`. |
 | Load 0.4.6, `record` a row, then load 0.4.7. A `state.json.pre-rollback-*` file exists, and the panel shows the 0.4.6 row | Partly pass (2026-11-19). 0.4.6 from `git archive 49e97eb` in a scratch folder, dev-loaded; the scratch agent's `record` said "Recorded." and the row went into the `storage.json` key. The 0.4.7 load logged `the state key changed after migration, copied it again; the old file is state.json.pre-rollback-1795104052855`; that file exists. The 0.4.7 `state.json` holds the 0.4.6 row, and the 0.4.7 prompt hook listed it to the agent. As designed, the earlier 0.4.7-only row is now only in the pre-rollback file. Panel not confirmed: `orca plugin shot` and `inbox.view` showed no tracked agent in the focused workspace. |
+
+## What needs you, and bots (0.5.0) — pending
+
+| Step | Result |
+|---|---|
+| Let an agent stop at a permission prompt. Its section says "Waiting for you in the terminal", and Go to terminal shows it | |
+| The status bar shows the same total as the panel's first line, and nothing at zero | |
+| One `record` gives one notification on the Mac. Say if the phone got it too | |
+| Three `record` calls within a few seconds give one notification at once, then "2 new questions" a minute later | |
+| Press "Mute notifications", then let an agent record: no notification. `orca plugin restart` sends none | |
+| Ask a bot: "Put a question on an item for me, with three options, one recommended." It shows under Bots with its options, and Open chat shows the chat | |
+
+## Orca chats (0.6.0) — pending
+
+Approve 0.6.0 at a time when no important chat works: a new server restarts each chat's agent at its next turn. Before you start the first chat, check that `~/.orca-agent-inbox/socket-path` and `~/.orca-agent-inbox/bin/agent-inbox.sh` exist.
+
+| Step | Result |
+|---|---|
+| Ask a bot for one Claude worker that records the question "Test: pick a color?" with Red and Blue. One notification, and one section "Claude chat · <workspace>" with the options as text | |
+| The same with a Codex worker. Codex shows no approval prompt for `record` | |
+| Close both workers. The rows stay. Copy puts the question and its options on the clipboard. Done closes one row, Dismiss the other, and each section goes | |
+| Ask a Claude chat to record, press `/clear`, then ask it to record again. Both rows are in one section | |
+| A new Claude terminal has the `orca-inbox` tools and no `agent-inbox` tools. In a new Codex terminal, `orca-inbox` records, and `agent-inbox` says "in this terminal, use the orca-inbox tools" | |
+| Ask a bot in its own chat to call `record`: no row | |
+| `~/.orca-agent-inbox/bin/agent-inbox.sh` names `/Applications/Orca.app/Contents/MacOS/Orca` as its runtime | |
+| Snooze a chat's row for 1 hour. The row goes, the counts drop, and the chat gets no message | |

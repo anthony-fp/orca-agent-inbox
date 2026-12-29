@@ -51,7 +51,14 @@ export type SessionState = {
   /** Codex identity stays with the session if /new reuses its pane for another thread. */
   agent: 'claude' | 'codex'
   codexHome: string | null
+  /** The Orca chat of a `chatKey` session, as it was at its last recorded call. `workspace` is the name. */
+  chat?: { sessionId: string; workspaceId: string; workspace: string }
 }
+
+/** The session key of an Orca chat: `/clear` changes the agent's session id, and never the chat's id. */
+export const chatKey = (chatId: string): string => `chat:${chatId}`
+/** The chat's id in a session key, or null for a terminal's session. */
+export const chatIdOf = (key: string): string | null => (key.startsWith('chat:') ? key.slice('chat:'.length) : null)
 
 /**
  * A press's result on its row. sending: typed into the terminal, no prompt seen yet. answered: the prompt showed in
@@ -152,10 +159,16 @@ function upgradeLabel(raw: unknown): PressLabel[] {
   return [label]
 }
 
+function upgradeChat(raw: unknown): SessionState['chat'] {
+  if (!isObject(raw) || typeof raw.sessionId !== 'string' || typeof raw.workspaceId !== 'string' || typeof raw.workspace !== 'string') return undefined
+  return { sessionId: raw.sessionId, workspaceId: raw.workspaceId, workspace: raw.workspace }
+}
+
 function upgradeSession(raw: unknown, now: number): SessionState {
   if (!isObject(raw)) return emptySession(now)
   const presses: Record<string, PressLabel> = {}
   for (const [id, l] of Object.entries(isObject(raw.presses) ? raw.presses : {})) for (const label of upgradeLabel(l)) presses[id] = label
+  const chat = upgradeChat(raw.chat)
   return {
     offset: typeof raw.offset === 'number' ? raw.offset : 0,
     queue: Array.isArray(raw.queue) ? raw.queue.flatMap(upgradeTurn) : [],
@@ -173,6 +186,7 @@ function upgradeSession(raw: unknown, now: number): SessionState {
     cwd: typeof raw.cwd === 'string' ? raw.cwd : null,
     agent: raw.agent === 'codex' ? 'codex' : 'claude',
     codexHome: typeof raw.codexHome === 'string' ? raw.codexHome : null,
+    ...(chat ? { chat } : {}),
   }
 }
 

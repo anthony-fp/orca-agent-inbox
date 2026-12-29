@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agent-inbox",
   "name": "Agent Inbox",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Adds an Agent Inbox tab to the right sidebar. It gives a high-level view of the workspace plan, the questions waiting on your decision, and the bugs your agent finds as it reads your code. It also lists the follow-up tasks you must do yourself, so you don't lose track of them. Works with Claude Code and Codex.",
   "engines": {
     "orca": ">=1.4.287"
@@ -22,7 +22,14 @@
     ],
     "hooks": [{ "event": "agent.launch.before" }],
     "events": [{ "on": "agent.status.changed" }, { "on": "workspace.changed" }],
-    "statusBarItems": [{ "id": "needs-you" }]
+    "statusBarItems": [{ "id": "needs-you" }],
+    "mcpServers": [
+      {
+        "name": "agent-inbox",
+        "command": "/bin/sh",
+        "args": ["-c", "exec /bin/sh \"$HOME/.orca-agent-inbox/bin/agent-inbox.sh\""]
+      }
+    ]
   },
   "capabilities": [
     { "kind": "agent:read" },

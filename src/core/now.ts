@@ -215,7 +215,7 @@ export function findingRows(ledger: Ledger, now = 0, fixesSent: Record<string, n
 }
 
 /** What a row's Copy press copies: its title, ask or text, and its detail and file when it has them. */
-export type CopySource = { kind: 'question' | 'task' | 'finding'; title: string; detail?: string; path?: string | null; steps?: Step[] }
+export type CopySource = { kind: 'question' | 'task' | 'finding'; title: string; detail?: string; path?: string | null; steps?: Step[]; lines?: string[] }
 
 /**
  * The text a row's Copy writes. A task with `terminal` steps copies their commands, one per line, and nothing else.
@@ -226,7 +226,7 @@ export function rowCopyText(row: CopySource): string {
     const commands = (row.steps ?? []).flatMap(s => s.helps.flatMap(h => (h.kind === 'terminal' ? [h.command] : [])))
     if (commands.length > 0) return commands.join('\n')
   }
-  return [`**${row.title}**`, row.detail || null, row.path ? `File: \`${row.path}\`` : null]
+  return [`**${row.title}**`, row.detail || null, row.lines?.join('\n') || null, row.path ? `File: \`${row.path}\`` : null]
     .filter(part => part !== null)
     .join('\n\n')
 }

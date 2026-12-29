@@ -7,8 +7,8 @@ An Orca plugin that adds an inbox icon to Orca's right sidebar. The panel shows 
 | Question | Decision |
 |---|---|
 | Where it shows | A new icon in Orca's right sidebar. The panel is the inbox's "Now" tab: questions, tasks, findings and the session plan with collapsible tasks. Files and PRs stay out: Orca's sidebar has its own. |
-| Who does the work | The plugin, alone. It needs no inbox mod, Codex plugin or MCP server. |
-| Which agents | Claude Code in version 1. Codex in version 2: see "Codex (version 2)". |
+| Who does the work | The plugin, alone. It needs no inbox mod or Codex plugin, and it brings its own MCP server. |
+| Which agents | Claude Code in version 1. Codex in version 2: see "Codex (version 2)". Orca chats of both since 0.6.0: see "Orca chats". |
 | How items arrive | Two ways, as in the inbox skill: the agent calls `record` and `close` and sees the open items beside each prompt, and the inbox model reads each finished turn. The launch hook adds the tools and the guidance to each tracked `claude` launch. |
 | Findings | Shown as in the inbox skill: Issues and Opportunities sections in the panel. A finding may show at once or at the end of the turn; it does not need to be instant. |
 | Shared code | Copied once from the inbox repo. This repo owns the copy from then on. |
@@ -29,7 +29,7 @@ An Orca plugin that adds an inbox icon to Orca's right sidebar. The panel shows 
    - Claude Code, `--resume <uuid>` with no `--fork-session`: keep that uuid. Every other resume form is not tracked: `--continue`, `--resume` with a name or no argument, and any `--fork-session`. The plugin never changes the flags a person chose, beyond adding `--session-id` to a new session.
    - Any other agent, Codex included, is not tracked in version 1. The hook passes its launch through unchanged.
    - The plugin saves `terminalId → { agent, sessionId }`.
-   - **An agent the plugin did not see launch has no section.** That covers a restored session and a `claude` typed into a plain shell. The panel says how many agents it does not track. It never guesses a match.
+   - **An agent the plugin did not see launch has no section.** That covers a restored session and a `claude` typed into a plain shell. The panel says how many agents it does not track. It never guesses a match. An Orca chat is the exception: see "Orca chats".
    - When a tracked Claude Code pane switches conversations with `/resume` or `/clear`, the prompt hook binds that terminal to the new session. Tool calls tagged with the launch id follow that binding.
 2. **A turn ends.** The plugin acts on `agent.status.changed` only when all of these hold:
    - `terminalId` is present and has a saved session.
@@ -101,9 +101,18 @@ Codex risks, each probed first in the build plan:
 - **C3. Sub-agent threads.** Find out whether `notify` fires for a guardian or sub-agent thread, and keep only the pane's main thread.
 - **C4. The eval.** Run the inbox repo's agent eval with `ORCA_CODEX` on Codex, as for Claude, and the model eval for `codex exec`.
 
+## Orca chats
+
+The launch hook never runs for an Orca chat, so the manifest gives chats their own server, `agent-inbox`: `bin/mcp-server.mjs --chat`. [orca-features-spec.md](orca-features-spec.md), part 3, has the rules.
+
+- The server sends the caller's id with each call: Orca's chat id for Claude, the thread id for Codex. The worker takes the call only when Orca's events and lists name one chat for it, outside the bots' homes (`src/chats.ts`). It has 3 s from the call's arrival to the start of the save, and else refuses with one sentence and saves nothing.
+- A chat has no prompt hook. Each answer ends with the open rows and their ids.
+- The section is in every workspace while it has an open row, with Copy, Snooze, Done and Dismiss. A press sends nothing to a chat. The panel gets the 10 newest chats with at most 50 open rows, and the number of the others (`fit` in `src/worker.ts`).
+- At each start, the worker writes the scripts to `~/.orca-agent-inbox/bin`, with a launcher that runs the server on Orca's own runtime, and its socket's path to `~/.orca-agent-inbox/socket-path`. It never removes them, so a worker that stops leaves them to the next one.
+
 ## State
 
-- The plugin keeps one ledger per agent session in `~/.orca-agent-inbox/state.json`, keyed by the session file's id (`docs/file-store-spec.md`). Snoozes and the notification mute stay in Orca's plugin storage (`storage:own`).
+- The plugin keeps one ledger per agent session in `~/.orca-agent-inbox/state.json`, keyed by the session file's id, or by `chat:<Orca's chat id>` for a chat (`docs/file-store-spec.md`). Snoozes and the notification mute stay in Orca's plugin storage (`storage:own`).
 - Saved state outlives the code: the state has a `version` field and an upgrade function from day one.
 
 ## Access the plugin asks for

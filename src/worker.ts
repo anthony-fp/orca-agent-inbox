@@ -9,6 +9,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 
 import { createBots } from './bots'
+import { createChats, type AgentRow, type WorkspaceRow } from './chats'
 import { copyToClipboard } from './clipboard'
 import { fileStore } from './file-store'
 import { launchOf, runOrca, type OrcaReply } from './orca-cli'
@@ -17,12 +18,12 @@ import { codexResumeStart, codexToolTurn, readCodexTurn, rolloutFor } from './co
 import { tagLaunch, tokenize } from './launch'
 import { runInboxModel } from './model'
 import { nowRows } from './core/now'
-import { headline, needsOf, total } from './needs'
+import { headline, isAwake, needsOf, total, type MoreChats } from './needs'
 import { createNotices } from './notices'
 import { createPresses, drawnToken, handoffText, labelledRows, rowLabel, setLabel, type PressInput, type TerminalStatus } from './presses'
 import type { CopyOutcome, FocusOutcome, HandoffOutcome, InboxSection, InboxView, MuteOutcome, OpenBotChatOutcome, OpenOutcome, OtherAgent, SnoozeOutcome } from './protocol'
-import { HANDLE, binPaths, createAnswerer, listen, socketPath, stableBinPaths } from './socket'
-import { emptySession, type CurrentState, type Handoff, type PressLabel, type SessionState } from './state'
+import { HANDLE, binPaths, createAnswerer, listen, socketPath, stableBinPaths, writeChatFiles } from './socket'
+import { chatIdOf, chatKey, emptySession, isObject, type CurrentState, type Handoff, type PressLabel, type SessionState } from './state'
 import { cwdOf, promptsBefore, wholeLinesEnd } from './transcript'
 import { createTracker, type Clock, type Storage, type TrackerDeps } from './turns'
 
@@ -34,6 +35,9 @@ const BOTS_MS = 5 * 60_000
 /** How long the bot read waits after a status change: the end of a turn sends several. */
 const BOTS_WAIT_MS = 2000
 const OPEN_CHAT_MS = 10_000
+/** The chats and their open rows in one view. Orca refuses a panel of more than 5000 nodes, and a long row takes about 40. */
+const MAX_CHATS = 10
+const MAX_CHAT_ROWS = 50
 
 export type WorkerDeps = {
   clock: Clock
@@ -47,8 +51,11 @@ export type WorkerDeps = {
   listDirs(path: string): Promise<string[]>
   /** Codex's rollout lookup, replaceable for tests that use hand-written files. */
   codexRollout?: typeof rolloutFor
-  /** The socket the agent's tools and prompt hook reach, and their scripts. Null: no socket, and launches get no tools. */
-  tools: { socketPath: string; mcpServer: string; promptHook: string } | null
+  /**
+   * The socket the agent's tools and prompt hook reach, and their scripts. `chatFile`: where the server of Orca's chats
+   * reads the socket's path. Null: no socket, and launches get no tools.
+   */
+  tools: { socketPath: string; mcpServer: string; promptHook: string; chatFile?: string } | null
   /** Writes the text to the system clipboard; throws when it cannot. Orca gives a panel no clipboard. */
   copy(text: string): Promise<void>
   /** Runs `orca <args> --json` (src/orca-cli.ts), for 60 s at most unless `timeoutMs` says less. It never throws. */
@@ -99,7 +106,7 @@ async function listDirs(path: string): Promise<string[]> {
 }
 
 /** `agent` is Orca's name for the agent, such as `claude` or `codex`: null when Orca does not know it, and an older Orca may leave it out. */
-type Agent = { terminalId: string | null; title: string | null; state: string; agent?: string | null; mainAgent?: { state?: string } }
+type Agent = { terminalId: string | null; title: string | null; state: string; agent?: string | null; sessionId?: string | null; mainAgent?: { state?: string } }
 
 /** An agent with no name counts as Claude: older Orca may leave it out. */
 const isOther = (agent: Agent) => agent.agent != null && agent.agent !== 'claude' && agent.agent !== 'codex'
@@ -240,6 +247,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
   orca.events.on('agent.status.changed', async event => {
     reloadSoon()
     bots.refresh(BOTS_WAIT_MS)
+    const chatId = chats.seen(event)
+    if (chatId !== null) void repairChat(chatId).catch(e => log(`chats: ${message(e)}`))
     // Spec step 2: the main agent's state, not the combined one; an older Orca has only `state`.
     const terminalId = event.terminalId
     if (!terminalId) return
@@ -401,6 +410,28 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     changed: reloadSoon,
     added: (sessionId, ids) => notices.add(sessionId, ids),
   })
+  const chats = createChats({
+    clock: deps.clock,
+    // A function's promise, because `ready` is made below.
+    ready: Promise.resolve().then(() => ready),
+    agents: async workspaceId => ((await orca.host.call('agents.list', { workspaceId })) as { agents: AgentRow[] }).agents,
+    workspaces: async () => ((await orca.host.call('workspace.list', {})) as { workspaces: WorkspaceRow[] }).workspaces,
+    botsRoot: join(deps.home, '.orca', 'bots'),
+    saved: () => Object.entries(tracker.state().sessions).flatMap(([key, { chat }]) => {
+      const chatId = chatIdOf(key)
+      return chatId !== null && chat ? [{ chatId, ...chat }] : []
+    }),
+    // A terminal's session has its own id as its key.
+    isTerminalThread: id => tracker.state().sessions[id] !== undefined,
+  })
+  /** Brings the saved chat of a session up to date with Orca's events. */
+  async function repairChat(chatId: string): Promise<void> {
+    await ready
+    const key = chatKey(chatId)
+    const session = tracker.state().sessions[key]
+    const chat = session && (await chats.repair(chatId, session.chat))
+    if (chat) await tracker.edit(key, s => ({ ...s, chat }))
+  }
   const isMuted = async () => (await orca.storage.get(MUTED)) === true
   const notices = createNotices({
     clock: deps.clock,
@@ -573,6 +604,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     edit: (id, change, opts) => tracker.edit(id, change, opts),
     now: () => deps.clock.now(),
     added: (sessionId, ids) => notices.add(sessionId, ids),
+    identify: chats.identify,
     planNote: async id => {
       const read = await readPlan(id)
       return read ? planNote(read.path, read.plan) : null
@@ -610,7 +642,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     ? listen(
         deps.tools.socketPath,
         async request => {
-          await ready
+          // A chat's call waits for `ready` inside its own time limit.
+          if (!isObject(request) || request.caller === undefined) await ready
           return answer(request)
         },
         log,
@@ -619,13 +652,26 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
         return null
       })
     : Promise.resolve(null)
+  const listening = server.then(async s => {
+    if (s && deps.tools?.chatFile) await writeChatFiles(deps.tools.chatFile, deps.tools.socketPath, dirname(deps.tools.mcpServer))
+  }).catch(e => log(`chats: could not write the server's files: ${message(e)}`))
 
+  type Paired = { terminalId: string | null; sessionId: string; session: SessionState; title: string; waiting: boolean; mainState?: string; isLaunch: boolean }
   /**
-   * Pairs each entry of `agents.list` with its session. The panel and the status bar both count from it, so it only reads.
-   * A Codex launch with no thread yet has an empty session and `isLaunch`.
+   * Pairs each entry of `agents.list` with its session, and adds each chat that has an open row, in any workspace. The
+   * panel and the status bar both count from it, so it only reads. A Codex launch with no thread yet has an empty session
+   * and `isLaunch`. A chat has no terminal.
    */
   function sectionsOf(agents: Agent[], state: CurrentState) {
-    const sections: { agent: Agent; terminalId: string; sessionId: string; session: SessionState; isLaunch: boolean }[] = []
+    const sections: Paired[] = []
+    const add = (agent: Agent, terminalId: string, sessionId: string, session: SessionState, isLaunch: boolean) =>
+      sections.push({ terminalId, sessionId, session, isLaunch, title: agent.title ?? (session.agent === 'codex' ? 'Codex' : 'Claude Code'), waiting: isWaiting(agent), mainState: agent.mainAgent?.state ?? agent.state })
+    const chatSections = new Map<string, Paired>()
+    for (const [sessionId, session] of Object.entries(state.sessions)) {
+      if (chatIdOf(sessionId) === null || session.ledger.items.length + session.ledger.findings.length === 0) continue
+      const title = [session.agent === 'codex' ? 'Codex chat' : 'Claude chat', session.chat?.workspace].filter(Boolean).join(' · ')
+      chatSections.set(sessionId, { terminalId: null, sessionId, session, title, waiting: false, isLaunch: false })
+    }
     const others: OtherAgent[] = []
     let untracked = 0
     // Orca gives one entry per status, and two statuses can resolve to one terminal: the newest entry comes first and
@@ -639,28 +685,57 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
       }
       const other = (title: string, name: string | null, reason?: OtherAgent['reason']) =>
         others.push({ key: terminalId ?? `agent-${n}`, terminalId, title: agent.title ?? title, waiting: isWaiting(agent), ...(name ? { agent: name } : {}), ...(reason ? { reason } : {}) })
+      const chatId = !terminalId && agent.sessionId ? chats.of(agent.sessionId) : null
+      const chat = chatId === null ? undefined : chatSections.get(chatKey(chatId))
+      if (chat) {
+        chat.waiting ||= isWaiting(agent)
+        continue
+      }
       const sessionId = terminalId ? state.terminals[terminalId]?.sessionId : undefined
       const session = sessionId ? state.sessions[sessionId] : undefined
       const launch = terminalId ? codexLaunches.get(terminalId) : undefined
       if (isOther(agent)) {
         const name = agent.agent ?? ''
         other(name.charAt(0).toUpperCase() + name.slice(1), name)
+      } else if (chatId !== null && !isWaiting(agent)) {
+        // A chat shows once it has a row or waits.
       } else if (terminalId && sessionId && session) {
-        sections.push({ agent, terminalId, sessionId, session, isLaunch: false })
+        add(agent, terminalId, sessionId, session, false)
       } else if (agent.agent === 'codex') {
         if (terminalId && launch?.kind === 'tracked')
-          sections.push({ agent, terminalId, sessionId: `codex-launch:${terminalId}`, session: { ...emptySession(launch.at), agent: 'codex' }, isLaunch: true })
+          add(agent, terminalId, `codex-launch:${terminalId}`, { ...emptySession(launch.at), agent: 'codex' }, true)
         else other('Codex', 'codex', launch?.kind === 'skipped' ? 'launch-skipped' : codexLaunchWithoutTerminal ? 'launch-unmatched' : undefined)
       } else if (agent.agent === null) other('Agent', null)
       else if (isWaiting(agent)) other('Claude Code', 'claude') // drawn under its own title, and so not counted too
       else untracked += 1
     }
-    return { sections, others, untracked }
+    return { sections: [...sections, ...chatSections.values()], others, untracked }
   }
 
   /** One session's snoozed rows, by row id. */
   const snoozedIn = (snoozed: Snoozes, sessionId: string): Snoozes =>
     Object.fromEntries(Object.entries(snoozed).filter(([key]) => key.startsWith(`${sessionId}:`)).map(([key, end]) => [key.slice(sessionId.length + 1), end]))
+
+  /** What `needsOf` reads of a section. */
+  const needing = (s: Paired, snoozed: Snoozes) => ({ ...nowRows(s.session.ledger), waiting: s.waiting, snoozed: snoozedIn(snoozed, s.sessionId) })
+
+  /** The sections to draw: each terminal, and the newest chats with an open row that is not snoozed, as many as fit. */
+  function fit(sections: Paired[], snoozed: Snoozes): { drawn: Paired[]; moreChats?: MoreChats } {
+    const now = deps.clock.now()
+    const isOpen = (s: Paired) => s.waiting || [...s.session.ledger.items, ...s.session.ledger.findings].some(r => isAwake({ snoozed: snoozedIn(snoozed, s.sessionId) }, r.id, now))
+    const chats = sections.filter(s => s.terminalId === null)
+    const open = chats.filter(isOpen).sort((a, b) => b.session.touchedAt - a.session.touchedAt)
+    let rows = 0
+    const cut = open.findIndex((s, n) => n >= MAX_CHATS || (rows += s.session.ledger.items.length + s.session.ledger.findings.length) > MAX_CHAT_ROWS)
+    const drawn = new Set(cut < 0 ? open : open.slice(0, cut))
+    const left = chats.filter(s => !drawn.has(s))
+    if (left.length === 0) return { drawn: sections }
+    const ends = left.flatMap(s => Object.values(snoozedIn(snoozed, s.sessionId))).filter(end => end > now)
+    return {
+      drawn: sections.filter(s => s.terminalId !== null || drawn.has(s)),
+      moreChats: { ...needsOf({ sections: left.map(s => needing(s, snoozed)), others: [] }, now), chats: open.length - drawn.size, wakeAt: ends.length > 0 ? Math.min(...ends) : null },
+    }
+  }
 
   let barRuns = 0
   /** The last values sent, as JSON. */
@@ -676,7 +751,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
       if (run !== barRuns) return
       const { sections, others } = sectionsOf(agents, tracker.state())
       const needs = needsOf({
-        sections: sections.map(s => ({ ...nowRows(s.session.ledger), waiting: isWaiting(s.agent), snoozed: snoozedIn(live, s.sessionId) })),
+        sections: sections.map(s => needing(s, live)),
         others,
       }, deps.clock.now())
       const text = headline(needs)
@@ -705,21 +780,21 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     const snoozed = await snoozes().catch(e => (log(`snooze: could not read: ${message(e)}`), {} as Snoozes))
     const muted = await isMuted().catch(e => (log(`mute: could not read: ${message(e)}`), false))
     const paired = sectionsOf(agents, state)
+    const { drawn, moreChats } = fit(paired.sections, snoozed)
     const sections: InboxSection[] = []
     let unread = 0
-    for (const { agent, terminalId, sessionId, session: s, isLaunch } of paired.sections) {
+    for (const { terminalId, sessionId, session: s, title, waiting, mainState, isLaunch } of drawn) {
       // Prefer the main agent's state when the host reports both.
-      const mainState = agent.mainAgent?.state ?? agent.state
-      if (!isLaunch && !statuses.has(terminalId) && STATES.includes(mainState)) statuses.set(terminalId, mainState as TerminalStatus)
+      if (!isLaunch && terminalId !== null && mainState && !statuses.has(terminalId) && STATES.includes(mainState)) statuses.set(terminalId, mainState as TerminalStatus)
       unread += s.unread
-      const { plan, error: planError, goal } = (!isLaunch && (plans.get(sessionId) ?? (await readPlan(sessionId)))) || { plan: null, error: null, goal: null }
-      const pane = state.panes[state.terminals[terminalId]?.paneKey ?? '']
+      const { plan, error: planError, goal } = (!isLaunch && terminalId !== null && (plans.get(sessionId) ?? (await readPlan(sessionId)))) || { plan: null, error: null, goal: null }
+      const pane = state.panes[state.terminals[terminalId ?? '']?.paneKey ?? '']
       sections.push({
         terminalId,
         sessionId,
-        title: agent.title ?? (s.agent === 'codex' ? 'Codex' : 'Claude Code'),
-        ...(s.agent === 'codex' ? { agent: 'codex' as const, trustHook: pane?.threadId !== sessionId || !pane.promptHookSeen } : {}),
-        waiting: isWaiting(agent),
+        title,
+        ...(s.agent === 'codex' ? { agent: 'codex' as const, trustHook: terminalId !== null && (pane?.threadId !== sessionId || !pane.promptHookSeen) } : {}),
+        waiting,
         drawn: isLaunch ? '' : drawnToken(s),
         lastActivity: s.touchedAt,
         plan,
@@ -731,7 +806,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
       })
     }
     sections.sort((a, b) => b.lastActivity - a.lastActivity)
-    return { sections, others: paired.others, untracked: paired.untracked, unread, muted, bots: bots.view() }
+    return { sections, ...(moreChats ? { moreChats } : {}), others: paired.others, untracked: paired.untracked, unread, muted, bots: bots.view() }
   })
 
   orca.panels.handle('inbox.copy', async ({ text }: { text: string }): Promise<CopyOutcome> => {
@@ -897,8 +972,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
   })
 
   return {
-    /** Settles once the socket file answers, or once listening failed. */
-    listening: server.then(() => undefined),
+    /** Settles once the socket file answers and the chats' files are written, or once either failed. */
+    listening,
     /** Closes the socket and removes its file. */
     async close(): Promise<void> {
       clearInterval(listing)
@@ -919,8 +994,8 @@ let worker: { close(): Promise<void> } | null = null
  * and start the worker on this machine: there it gets no socket, since one on the shared path would replace the live
  * worker's socket and remove it on close.
  */
-export function liveTools(env: NodeJS.ProcessEnv): WorkerDeps['tools'] {
-  return env.ORCA_PLUGIN_TEST_ROOT ? null : { socketPath: socketPath(), ...binPaths() }
+export function liveTools(env: NodeJS.ProcessEnv, home = homedir()): WorkerDeps['tools'] {
+  return env.ORCA_PLUGIN_TEST_ROOT ? null : { socketPath: socketPath(), ...binPaths(), chatFile: join(home, '.orca-agent-inbox', 'socket-path') }
 }
 
 /** The state file in `~/.orca-agent-inbox`. None under `orca plugin check` and `orca plugin test`: Orca's own storage, so a test run never touches the folder. */

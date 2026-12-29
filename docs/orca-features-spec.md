@@ -40,7 +40,7 @@ The user sees everything that waits on them: from terminal agents and from bots,
 - The tools carry truthful annotations, so Codex does not ask for approval on each call.
 - Rows are keyed by the Orca chat, so they stay in one section after `/clear`. They stay visible after the chat closes, with the workspace name, until they are closed or dismissed.
 - Only rows that the agent records or closes itself. The inbox model does not read chat transcripts.
-- A chat row's buttons are Copy, Done and Dismiss. We do not send answers: Orca can deliver a message to a newer conversation of the same chat, for example after `/clear`.
+- A chat row's buttons are Copy, Snooze, Done and Dismiss. We do not send answers: Orca can deliver a message to a newer conversation of the same chat, for example after `/clear`.
 - Test: a fake MCP client and fixtures first, then one real Claude worker and one real Codex worker that a bot starts, at the approval of the release. No second Orca and no second sign-in.
 - Later, each only with proof: sent answers, transcript reading.
 - Evidence (2026-12-28, Codex 0.180.0): each `tools/call` named its own thread in 6 of 6 cases, with two threads at once, a resume, a subagent, a new thread, a fork and a shared server process. That Orca shows a plugin the same id is read in its source, not yet seen live.

@@ -24,6 +24,16 @@ The panel has one section per tracked agent. Agents that need you come first, th
 
 The plugin tracks Claude Code and Codex agents that Orca launches. The first time a Codex agent starts with the plugin, Codex shows "Hooks need review". Choose "Trust all and continue" once for each Codex account. Until you do, that agent's section says "Trust the Agent Inbox hook in Codex", and its answer buttons offer Copy instead of sending.
 
+## Orca chats
+
+Claude Code and Codex chats in Orca, such as the ones a bot starts, get the `agent-inbox` MCP server with the tools `record` and `close`. A chat shows in the panel when it records something, in every workspace, with its workspace name. Its rows stay after the chat closes, until you press Done or Dismiss, and they count in the summary line, the status bar and the notifications.
+
+- A chat row has Copy, Snooze, Done and Dismiss, and a finding has no Done. You answer in the chat, so its options are text.
+- The panel shows only what the chat records. The plugin does not read the chat's transcript.
+- The panel shows the 10 newest chats, or fewer when they have many rows, and says how many more there are. The counts include them all.
+- A bot's own chat and a subagent cannot record.
+- To turn it off, open Settings → MCP servers in Orca and turn off `agent-inbox` under "From plugins". Terminals do not use it.
+
 ## Install and develop
 
 The plugin needs Orca 1.4.287 or later.
@@ -46,12 +56,13 @@ Loading grants the plugin its access, so read the manifest and the sections belo
 | Access | What the plugin does with it |
 |---|---|
 | `agent.launch.before` hook | Tags each new `claude` launch and adds config flags to each `codex` launch, so the plugin knows its session (see below). It passes every other launch through unchanged. |
-| `agent.status.changed` event | Learns when an agent's turn ends (`done`), so it reads the turn from the transcript (a Codex rollout, for Codex). |
-| `agent:read` | Lists the agents in the focused workspace, to draw a section for each one and to count the agents it does not track. |
+| `agent.status.changed` event | Learns when an agent's turn ends (`done`), so it reads the turn from the transcript (a Codex rollout, for Codex). It also gives the ids of each Orca chat, so a chat's rows go to the correct chat. |
+| `agent-inbox` MCP server | Gives Orca's Claude Code and Codex chats the `record` and `close` tools. It runs a script in `~/.orca-agent-inbox/bin` on Orca's own runtime, so a chat needs no `node`. |
+| `agent:read` | Lists the agents in the focused workspace, to draw a section for each one and to count the agents it does not track. When a chat records something, it also lists the agents in that chat's workspace. |
 | `terminal:send` | Types your answer, reply or hand-off into the agent's terminal when you press a button, including while the agent is working. |
 | `storage:own` | Keeps your snoozes and the notification mute in the plugin's own storage. It also reads the ledgers that a version before 0.4.7 kept there. |
 | `notifications:show` | Shows a notification for a new question or task. |
-| `workspace:read` | Lists the workspaces when you press Open, to find the one on this machine that holds the agent's folder. |
+| `workspace:read` | Lists the workspaces when you press Open, to find the one on this machine that holds the agent's folder, and when a chat records something, to find that chat's workspace. |
 | `workspace:write` | Opens a row's file in Orca's editor when you press Open, and shows an agent's terminal when you press Go to terminal. |
 | `workspace.changed` event | Counts again for the status bar when you go to another workspace. |
 
@@ -69,7 +80,7 @@ The launch hook inserts these flags right after `claude` and changes nothing els
 If the launch already sets `--mcp-config`, `--strict-mcp-config`, `--append-system-prompt` or `--settings`, the plugin tracks the session but adds no tools, and the panel says "No tools" for that agent.
 
 The MCP server (`bin/mcp-server.mjs`) and the prompt hook (`bin/prompt-hook.mjs`) are thin clients. They pass each call to the worker over a local Unix socket, `orca-agent-inbox-<uid>/worker.sock` in the system temp folder, with mode 0600 in a folder only your user can open. The worker is the only writer.
-Launch scripts run from a fixed copy beside the socket, so running sessions survive plugin updates.
+Launch scripts run from a fixed copy beside the socket, so running sessions survive plugin updates. The chats' server runs from a second copy in `~/.orca-agent-inbox/bin`, and finds the socket through `~/.orca-agent-inbox/socket-path`.
 
 ## What it adds to each tracked `codex` launch
 
@@ -92,6 +103,7 @@ For a Codex agent it runs `codex exec --ephemeral --ignore-user-config --ignore-
 
 ## What it does not track
 
+- An Orca chat that has recorded nothing.
 - A session started outside Orca's agent launcher, such as `claude` or `codex resume` typed into a plain shell. The panel shows how many such agents it sees as "N agents not tracked".
 - A restored session, `--continue`, `--resume` with a name or no id, and `--fork-session`.
 - Agents on SSH or WSL hosts.

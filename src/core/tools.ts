@@ -76,13 +76,16 @@ Do not record rhetorical questions, offers to continue when continuing is the de
 
 const CLOSE_DESCRIPTION = `Close an open item or finding by its id, such as i35 or f12, as listed in the latest "inbox:" text beside the user's prompt. Pass the user's answer when their message answered it, and a reason otherwise.`
 
+/** True of both tools: they change only the user's own list. Without these, Codex asks for approval on each call. */
+const ANNOTATIONS = { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
+
 /** The tools the agent calls. A host registers these through its own API and answers each call itself. */
 export function agentTools(
   host: Host,
-): { name: 'record' | 'close'; description: string; inputSchema: Record<string, unknown> }[] {
+): { name: 'record' | 'close'; description: string; inputSchema: Record<string, unknown>; annotations: Record<string, boolean> }[] {
   return [
-    { name: 'record', description: recordDescription(host), inputSchema: RECORD_SCHEMA },
-    { name: 'close', description: CLOSE_DESCRIPTION, inputSchema: CLOSE_SCHEMA },
+    { name: 'record', description: recordDescription(host), inputSchema: RECORD_SCHEMA, annotations: ANNOTATIONS },
+    { name: 'close', description: CLOSE_DESCRIPTION, inputSchema: CLOSE_SCHEMA, annotations: ANNOTATIONS },
   ]
 }
 
@@ -217,6 +220,6 @@ export function recordClose(
 
   return {
     ledger,
-    result: `Not closed: no open item or finding has the id ${id}. The open ones are listed beside the user's latest message.`,
+    result: `Not closed: no open item or finding has the id ${id}.${host.listsInAnswers ? '' : " The open ones are listed beside the user's latest message."}`,
   }
 }

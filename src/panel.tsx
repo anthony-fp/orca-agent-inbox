@@ -91,7 +91,7 @@ let wake: ReturnType<typeof setTimeout> | undefined
 /** The view without its snoozed rows, and the timer set for the earliest snooze's end. */
 function hideSnoozed(view: InboxView): InboxView {
   const now = Date.now()
-  const ends = view.sections.flatMap(s => Object.values(s.snoozed)).filter(end => end > now)
+  const ends = [...view.sections.flatMap(s => Object.values(s.snoozed)), view.moreChats?.wakeAt ?? 0].filter(end => end > now)
   clearTimeout(wake)
   wake = ends.length > 0 ? setTimeout(() => void load(), Math.min(...ends) - now) : undefined
   const sections = view.sections.map(s => {
@@ -125,7 +125,7 @@ async function press(s: InboxSection, row: Pressable, what: PressWhat): Promise<
   const key = rowKey(s, row.id)
   const { action } = what
   update(local, m => ({ ...m, [key]: { label: PENDING[action], pending: true, error: false } }))
-  const input: PressInput = { terminalId: s.terminalId, sessionId: s.sessionId, drawn: s.drawn, id: row.id, ...what }
+  const input: PressInput = { terminalId: s.terminalId ?? '', sessionId: s.sessionId, drawn: s.drawn, id: row.id, ...what }
   let label: RowLabel
   let error = false
   try {
@@ -584,6 +584,42 @@ function Task({ section, row }: { section: InboxSection; row: LabelledRow }) {
   )
 }
 
+/** A step as text: what the button would run, open or copy. */
+const stepText = (step: Step) => step.helps.map(h => ('command' in h ? h.command : 'path' in h ? h.path : 'url' in h ? h.url : h.text)).join(' ')
+
+/** The buttons of a chat's row. Nothing here reaches the chat. A finding has no Done. */
+function ChatButtons({ section, row, source, busy }: { section: InboxSection; row: Pressable; source: CopySource; busy: boolean }) {
+  return (
+    <Row gap="xs" wrap>
+      <CopyButton section={section} row={row} source={source} busy={busy} />
+      <SnoozeButton rowKey={rowKey(section, row.id)} busy={busy} />
+      {source.kind !== 'finding' && (
+        <Button size="sm" variant="solid" disabled={busy} onPress={() => press(section, row, { action: 'done' })}>
+          Done
+        </Button>
+      )}
+      <Button size="sm" variant="ghost" disabled={busy} onPress={() => press(section, row, { action: 'dismiss' })}>
+        Dismiss
+      </Button>
+    </Row>
+  )
+}
+
+/** A chat's question or task. Its options and steps are text, because the answer goes in the chat. */
+function ChatItem({ section, row, kind }: { section: InboxSection; row: LabelledRow; kind: 'question' | 'task' }) {
+  const { key, label, busy } = rowState(section, row)
+  const lines = [...row.choices.map(c => (c.isRec ? `${c.label} (recommended)` : c.label)), ...row.steps.map(stepText)].map(l => `• ${l}`)
+  return (
+    <Stack gap="xs">
+      <RowHead row={row} />
+      {lines.map((line, n) => <Text key={`line-${n}`} size="sm">{clip(line, 200)}</Text>)}
+      <ChatButtons section={section} row={row} source={{ kind, title: row.text, lines, steps: row.steps, path: row.path }} busy={busy} />
+      <SnoozeMenu section={section} row={row} busy={busy} />
+      <Labels rowKey={key} label={label} />
+    </Stack>
+  )
+}
+
 /** A group's closed items under a folded "N closed" line, newest first, as the inbox's closed list shows them. */
 function ClosedFold({ group }: { group: ClosedGroup }) {
   if (group.total === 0) return null
@@ -627,6 +663,7 @@ const FINDING_TONES = { issue: 'warning', opportunity: 'success' } as const
  */
 function Finding({ section, row }: { section: InboxSection; row: LabelledFinding }) {
   const { key, label, busy } = rowState(section, row)
+  const source: CopySource = { kind: 'finding', title: row.title, detail: row.detail, path: row.path }
   return (
     <Stack gap="xs">
       <Row gap="sm" align="start" justify="between">
@@ -646,25 +683,29 @@ function Finding({ section, row }: { section: InboxSection; row: LabelledFinding
           {`Relevant file: ${row.fileName}`}
         </Text>
       )}
-      <Row gap="xs" wrap>
-        <Button size="sm" variant="solid" disabled={busy} onPress={() => press(section, row, { action: 'fix' })}>
-          {section.trustHook ? `Copy ${row.fix}` : row.fix}
-        </Button>
-        <Button size="sm" variant="outline" disabled={busy} onPress={() => press(section, row, { action: 'issue' })}>
-          {section.trustHook ? 'Copy issue request' : 'File issue'}
-        </Button>
-        <Button size="sm" variant="outline" disabled={busy} onPress={() => update(replying, m => ({ ...m, [key]: true }))}>
-          Reply
-        </Button>
-        <ExplainButton section={section} row={row} busy={busy} />
-        <OpenButton section={section} row={row} path={row.path} busy={busy} />
-        <CopyButton section={section} row={row} source={{ kind: 'finding', title: row.title, detail: row.detail, path: row.path }} busy={busy} />
-        <HandOffButton section={section} row={row} busy={busy} />
-        <SnoozeButton rowKey={key} busy={busy} />
-        <Button size="sm" variant="ghost" disabled={busy} onPress={() => press(section, row, { action: 'dismiss' })}>
-          Dismiss
-        </Button>
-      </Row>
+      {section.terminalId === null ? (
+        <ChatButtons section={section} row={row} source={source} busy={busy} />
+      ) : (
+        <Row gap="xs" wrap>
+          <Button size="sm" variant="solid" disabled={busy} onPress={() => press(section, row, { action: 'fix' })}>
+            {section.trustHook ? `Copy ${row.fix}` : row.fix}
+          </Button>
+          <Button size="sm" variant="outline" disabled={busy} onPress={() => press(section, row, { action: 'issue' })}>
+            {section.trustHook ? 'Copy issue request' : 'File issue'}
+          </Button>
+          <Button size="sm" variant="outline" disabled={busy} onPress={() => update(replying, m => ({ ...m, [key]: true }))}>
+            Reply
+          </Button>
+          <ExplainButton section={section} row={row} busy={busy} />
+          <OpenButton section={section} row={row} path={row.path} busy={busy} />
+          <CopyButton section={section} row={row} source={source} busy={busy} />
+          <HandOffButton section={section} row={row} busy={busy} />
+          <SnoozeButton rowKey={key} busy={busy} />
+          <Button size="sm" variant="ghost" disabled={busy} onPress={() => press(section, row, { action: 'dismiss' })}>
+            Dismiss
+          </Button>
+        </Row>
+      )}
       <SnoozeMenu section={section} row={row} busy={busy} />
       {read(replying)[key] === true && <ReplyField section={section} row={row} hint={`Your reply to ${section.agent === 'codex' ? 'Codex' : 'Claude'}`} busy={busy} />}
       <Labels rowKey={key} label={label} />
@@ -827,6 +868,7 @@ function isEmpty(s: InboxSection): boolean {
 
 function Section({ section }: { section: InboxSection }) {
   const { questions, tasks, closed, findings } = section
+  const isChat = section.terminalId === null
   return (
     <Stack gap="sm">
       <Heading level={3}>{section.title}</Heading>
@@ -848,9 +890,9 @@ function Section({ section }: { section: InboxSection }) {
         title="Questions"
         rows={questions}
         closed={closed.questions}
-        draw={row => <Question key={row.id} section={section} row={row} />}
+        draw={row => (isChat ? <ChatItem key={row.id} section={section} row={row} kind="question" /> : <Question key={row.id} section={section} row={row} />)}
       />
-      <Group title="Tasks" rows={tasks} closed={closed.tasks} draw={row => <Task key={row.id} section={section} row={row} />} />
+      <Group title="Tasks" rows={tasks} closed={closed.tasks} draw={row => (isChat ? <ChatItem key={row.id} section={section} row={row} kind="task" /> : <Task key={row.id} section={section} row={row} />)} />
       {hasFindings(section) && (
         <>
           <Group
@@ -998,7 +1040,7 @@ function Footer({ view }: { view: InboxView }) {
             Started outside Orca's launch, or restored after a restart.
           </Text>
           <Text size="xs" muted>
-            Agents started from Orca's chat UI can't be tracked. Start Claude Code or Codex in a terminal tab instead.
+            Chats show here when they record something.
           </Text>
         </Stack>
       )}
@@ -1088,10 +1130,12 @@ export default function Panel() {
       </Callout>
     )
   const needs = headline(needsOf(state.view, Date.now()))
+  const more = state.view.moreChats?.chats ?? 0
   return (
     <Stack gap="md">
       {needs !== null && <Text weight="semibold">{needs}</Text>}
       <Body view={state.view} />
+      {more > 0 && <Text muted size="sm">{`${count(more, 'more chat has', 'more chats have')} open rows. They show here when you close some of these.`}</Text>}
       <Bots bots={state.view.bots} />
       <Footer view={state.view} />
     </Stack>

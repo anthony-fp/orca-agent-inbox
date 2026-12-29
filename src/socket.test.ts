@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { after, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -18,7 +18,7 @@ import { ORCA, inboxText } from './core/model-text'
 import { planNote } from './core/plan'
 import { agentTools, recordItem } from './core/tools'
 import type { ModelResult } from './model'
-import { activeTurn, binPaths, createAnswerer, listen, socketPath, stableBinPaths, type Answer } from './socket'
+import { activeTurn, binPaths, createAnswerer, listen, scriptRuntime, socketPath, stableBinPaths, writeChatFiles, type Answer } from './socket'
 import { STATE_KEY, type State } from './state'
 import { fakeClock } from './test-clock'
 import { createTracker } from './turns'
@@ -771,4 +771,31 @@ test('added: a record whose save fails never calls it, though a save of another 
     assert.equal(writes.length, 0, 'all three writes ran')
     assert.deepEqual(added, [], undo)
   }
+})
+
+test('the runtime for the scripts is the main program of Orca, else this Node; a compiled runtime runs no script', () => {
+  const orca = '/Apps/Orca.app/Contents/MacOS/Orca'
+  const at = (execPath: string, isBun: boolean) => scriptRuntime({ execPath, isBun, exists: p => p === orca })
+  assert.equal(at('/Apps/Orca.app/Contents/Resources/runtime/bun-aot/orca-runtime', true), orca)
+  assert.equal(at('/Apps/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper', false), orca)
+  assert.equal(at('/usr/local/bin/node', false), '/usr/local/bin/node')
+  assert.equal(at('/opt/orca/resources/runtime/bun-aot/orca-runtime', true), '')
+})
+
+test('the chat launcher needs no node on PATH, and takes the one on PATH when its runtime is gone', async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oai it's-"))
+  const file = join(dir, 'socket-path')
+  const list = async (path: string) => {
+    const child = spawn('/bin/sh', [join(dir, 'bin', 'agent-inbox.sh')], { env: { HOME: dir, PATH: path, NODE_OPTIONS: '--no-such-option' }, timeout: 5000 })
+    let out = ''
+    child.stdout.on('data', chunk => (out += chunk))
+    child.stdin.end(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })}\n`)
+    await new Promise(r => child.on('close', r))
+    return JSON.parse(out).result.tools.length
+  }
+  await writeChatFiles(file, '/no/socket', BIN)
+  assert.equal(await list('/usr/bin:/bin'), 2)
+  await writeChatFiles(file, '/no/socket', BIN, '/gone/Orca')
+  assert.equal(await list(`${dirname(process.execPath)}:/usr/bin:/bin`), 2)
+  rmSync(dir, { recursive: true, force: true })
 })
