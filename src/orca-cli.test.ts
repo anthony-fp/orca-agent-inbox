@@ -65,6 +65,13 @@ test('a timeout is uncertain, not an error: the CLI may have made the worktree',
   assert.deepEqual(out, { kind: 'uncertain', error: 'no answer in 60 s', operationId: null })
 })
 
+test('a given timeout reaches the run, and the error names it', async () => {
+  const s = stub({ error: Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGTERM' }) })
+  const out = await runOrca(['bot', 'list'], { execFile: s.execFile, at: machine([]), timeoutMs: 10_000 })
+  assert.equal(s.calls[0]?.timeout, 10_000)
+  assert.deepEqual(out, { kind: 'uncertain', error: 'no answer in 10 s', operationId: null })
+})
+
 test('a lost reply (text that is not JSON) is uncertain; a missing binary is a clean error', async () => {
   const lost = await runOrca(['worktree', 'create'], { execFile: stub({ stdout: 'Segmentation fault' }).execFile, at: machine([]) })
   assert.equal(lost.kind, 'uncertain')

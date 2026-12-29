@@ -255,8 +255,9 @@ describe('the file store', () => {
   describe('the owner check', () => {
     const json = (dir: string) => JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
     const LOST = 'turns: another worker owns the state'
+    const LOST_ERROR = { message: LOST }
 
-    test('a second store that takes ownership makes the first stop saving', async () => {
+    test('a second store that takes ownership makes the first stop saving, and its saves reject', async () => {
       const dir = tempDir()
       const a = store(dir)
       await a.store.get(STATE_KEY)
@@ -264,15 +265,38 @@ describe('the file store', () => {
       const b = store(dir).store
       assert.deepEqual(await b.get(STATE_KEY), stateWith('a1'))
       await b.set(STATE_KEY, stateWith('b1'))
-      await a.store.set(STATE_KEY, stateWith('a2'))
-      await a.store.set(STATE_KEY, stateWith('a3'))
+      await assert.rejects(a.store.set(STATE_KEY, stateWith('a2')), LOST_ERROR)
+      await assert.rejects(a.store.set(STATE_KEY, stateWith('a3')), LOST_ERROR)
       assert.deepEqual(json(dir), stateWith('b1'))
       assert.deepEqual(a.lines, [LOST])
       const before = readFileSync(join(dir, 'state.json'))
-      await a.store.set(STATE_KEY, stateWith('a4'))
+      await assert.rejects(a.store.set(STATE_KEY, stateWith('a4')), LOST_ERROR)
       assert.deepEqual(readFileSync(join(dir, 'state.json')), before)
       assert.deepEqual(a.lines, [LOST])
       assert.deepEqual(temps(dir), [])
+    })
+
+    test('a store that loses ownership between its check and its rename rejects that save', async () => {
+      const dir = tempDir()
+      const b = store(dir).store
+      let race = false
+      const a = store(dir, fakeBackup(), {
+        rename: async (from, to) => {
+          if (race && to.endsWith('state.json')) {
+            await b.get(STATE_KEY)
+            await b.set(STATE_KEY, stateWith('b1'))
+          }
+          await rename(from, to)
+        },
+      })
+      await a.store.get(STATE_KEY)
+      await a.store.set(STATE_KEY, stateWith('a1'))
+      race = true
+      await assert.rejects(a.store.set(STATE_KEY, stateWith('a2')), LOST_ERROR)
+      assert.deepEqual(a.lines, [LOST])
+      assert.deepEqual(json(dir), stateWith('a2'), 'the accepted window: the late rename landed')
+      await b.set(STATE_KEY, stateWith('b2'))
+      assert.deepEqual(json(dir), stateWith('b2'), "the newer worker's next save replaces it")
     })
 
     test('the owner file has mode 0600', async () => {
@@ -282,13 +306,13 @@ describe('the file store', () => {
       assert.match(readFileSync(join(dir, 'owner'), 'utf8'), /^[0-9a-f]{32}$/)
     })
 
-    test('a store whose owner file is removed stops saving', async () => {
+    test('a store whose owner file is removed stops saving, and its saves reject', async () => {
       const dir = tempDir()
       const a = store(dir)
       await a.store.get(STATE_KEY)
       await a.store.set(STATE_KEY, stateWith('a1'))
       rmSync(join(dir, 'owner'))
-      await a.store.set(STATE_KEY, stateWith('a2'))
+      await assert.rejects(a.store.set(STATE_KEY, stateWith('a2')), LOST_ERROR)
       assert.deepEqual(json(dir), stateWith('a1'))
       assert.deepEqual(a.lines, [LOST])
       assert.deepEqual(temps(dir), [])
@@ -381,7 +405,7 @@ describe('the file store', () => {
       assert.match(a.lines[0]!, /^turns: state\.json is corrupt, copied to state\.json\.corrupt-\d+$/)
       assert.equal(a.lines[1], LOST)
       assert.equal(readdirSync(dir).filter(n => n.startsWith('state.json.corrupt-')).length, 2)
-      await a.store.set(STATE_KEY, stateWith('a1'))
+      await assert.rejects(a.store.set(STATE_KEY, stateWith('a1')), LOST_ERROR)
       assert.deepEqual(json(dir), stateWith('S'))
       assert.deepEqual(await store(dir, backup).store.get(STATE_KEY), stateWith('S'))
       assert.deepEqual(temps(dir), [])

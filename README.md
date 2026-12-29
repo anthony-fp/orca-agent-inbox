@@ -11,13 +11,22 @@ Every question, task and finding also has Explain and Copy. Explain asks the age
 
 A row with a file has Open, which opens the file in Orca's editor. Every task and finding has Hand off: it makes a child worktree with the `orca` CLI and starts the same kind of agent there, with the row as its prompt. The row then reads "✓ Handed off to <worktree>" and has no Hand off button. Every row has Snooze, with "1 hour" and "Tomorrow 9am": it hides the row in the panel until then. The agent still sees a snoozed row as open.
 
-The panel has one section per tracked agent, newest activity first. Under each agent's title, the goal line shows the first `## ` heading of its plan file.
+The panel has one section per tracked agent. Agents that need you come first, then the newest activity. Under each agent's title, the goal line shows the first `## ` heading of its plan file.
+
+## What needs you
+
+- **Summary line**: the top of the panel counts what waits on you, such as "2 agents need you · 3 questions · 1 task". An agent that waits in its terminal says so and has Go to terminal. Snoozed rows do not count.
+- **Status bar**: Orca's status bar shows the same total for the focused workspace, and nothing when it is zero.
+- **Notifications**: a new question or task sends one notification. More rows in the next minute come as one notification with a count. "Mute notifications" at the bottom of the panel turns them off.
+- **Bots**: the last group shows the open questions of your Orca bots, for every workspace. Options are text only, because Orca takes the answer in the bot's chat: press Open chat. If you share a bot, a teammate's question can show too. Bot questions do not count in the summary line or the status bar, and the plugin sends no notification for them. Paused bots and bots on paired servers are not read; the panel names a server that it did not read.
 
 ## Claude Code and Codex
 
 The plugin tracks Claude Code and Codex agents that Orca launches. The first time a Codex agent starts with the plugin, Codex shows "Hooks need review". Choose "Trust all and continue" once for each Codex account. Until you do, that agent's section says "Trust the Agent Inbox hook in Codex", and its answer buttons offer Copy instead of sending.
 
 ## Install and develop
+
+The plugin needs Orca 1.4.287 or later.
 
 The plugin is not in a catalog yet. Load it from a clone:
 
@@ -40,9 +49,13 @@ Loading grants the plugin its access, so read the manifest and the sections belo
 | `agent.status.changed` event | Learns when an agent's turn ends (`done`), so it reads the turn from the transcript (a Codex rollout, for Codex). |
 | `agent:read` | Lists the agents in the focused workspace, to draw a section for each one and to count the agents it does not track. |
 | `terminal:send` | Types your answer, reply or hand-off into the agent's terminal when you press a button, including while the agent is working. |
-| `storage:own` | Keeps one ledger (questions, tasks, findings, press labels) per agent session in the plugin's own storage. |
+| `storage:own` | Keeps your snoozes and the notification mute in the plugin's own storage. It also reads the ledgers that a version before 0.4.7 kept there. |
+| `notifications:show` | Shows a notification for a new question or task. |
 | `workspace:read` | Lists the workspaces when you press Open, to find the one on this machine that holds the agent's folder. |
-| `workspace:write` | Opens a row's file in Orca's editor when you press Open. |
+| `workspace:write` | Opens a row's file in Orca's editor when you press Open, and shows an agent's terminal when you press Go to terminal. |
+| `workspace.changed` event | Counts again for the status bar when you go to another workspace. |
+
+The plugin keeps one ledger (questions, tasks, findings, press labels) per agent session in `~/.orca-agent-inbox/state.json`, which only your user can read. It also runs the `orca` CLI, to hand off a row, list the open terminals, read your bots' questions and open a bot's chat. It does not save bot questions.
 
 ## What it adds to each tracked `claude` launch
 

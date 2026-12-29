@@ -8,6 +8,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 import type { OrcaWorkerApi } from 'orca/worker'
 
+import { createBots } from './bots'
 import { copyToClipboard } from './clipboard'
 import { fileStore } from './file-store'
 import { launchOf, runOrca, type OrcaReply } from './orca-cli'
@@ -15,16 +16,24 @@ import { parsePlan, planGoal, planNote, planPath, type PlanView } from './core/p
 import { codexResumeStart, codexToolTurn, readCodexTurn, rolloutFor } from './core/codex-transcript'
 import { tagLaunch, tokenize } from './launch'
 import { runInboxModel } from './model'
+import { nowRows } from './core/now'
+import { headline, needsOf, total } from './needs'
+import { createNotices } from './notices'
 import { createPresses, drawnToken, handoffText, labelledRows, rowLabel, setLabel, type PressInput, type TerminalStatus } from './presses'
-import type { CopyOutcome, HandoffOutcome, InboxSection, InboxView, OpenOutcome, OtherAgent, SnoozeOutcome } from './protocol'
+import type { CopyOutcome, FocusOutcome, HandoffOutcome, InboxSection, InboxView, MuteOutcome, OpenBotChatOutcome, OpenOutcome, OtherAgent, SnoozeOutcome } from './protocol'
 import { HANDLE, binPaths, createAnswerer, listen, socketPath, stableBinPaths } from './socket'
-import { emptySession, type Handoff, type PressLabel } from './state'
+import { emptySession, type CurrentState, type Handoff, type PressLabel, type SessionState } from './state'
 import { cwdOf, promptsBefore, wholeLinesEnd } from './transcript'
 import { createTracker, type Clock, type Storage, type TrackerDeps } from './turns'
 
 const STATES = ['working', 'blocked', 'waiting', 'done']
 /** How often the worker lists live terminals for the retention rule (src/turns.ts evictable). */
 const LIST_MS = 60_000
+/** How often the worker reads the bots when nothing else asks. */
+const BOTS_MS = 5 * 60_000
+/** How long the bot read waits after a status change: the end of a turn sends several. */
+const BOTS_WAIT_MS = 2000
+const OPEN_CHAT_MS = 10_000
 
 export type WorkerDeps = {
   clock: Clock
@@ -42,8 +51,8 @@ export type WorkerDeps = {
   tools: { socketPath: string; mcpServer: string; promptHook: string } | null
   /** Writes the text to the system clipboard; throws when it cannot. Orca gives a panel no clipboard. */
   copy(text: string): Promise<void>
-  /** Runs `orca <args> --json` (src/orca-cli.ts). It never throws. */
-  orca(args: string[]): Promise<OrcaReply>
+  /** Runs `orca <args> --json` (src/orca-cli.ts), for 60 s at most unless `timeoutMs` says less. It never throws. */
+  orca(args: string[], timeoutMs?: number): Promise<OrcaReply>
   /** Where the tracker keeps the state, over Orca storage as its backup (src/file-store.ts). None: Orca storage. */
   store?(backup: OrcaWorkerApi['storage'], log: (m: string) => void): Storage
 }
@@ -89,11 +98,14 @@ async function listDirs(path: string): Promise<string[]> {
   }
 }
 
-/** `agent` is Orca's name for the agent, such as `claude` or `codex`; an older Orca may leave it out. */
-type Agent = { terminalId: string | null; title: string | null; state: string; agent?: string; mainAgent?: { state?: string } }
+/** `agent` is Orca's name for the agent, such as `claude` or `codex`: null when Orca does not know it, and an older Orca may leave it out. */
+type Agent = { terminalId: string | null; title: string | null; state: string; agent?: string | null; mainAgent?: { state?: string } }
 
 /** An agent with no name counts as Claude: older Orca may leave it out. */
-const isOther = (agent: Agent) => agent.agent !== undefined && agent.agent !== 'claude' && agent.agent !== 'codex'
+const isOther = (agent: Agent) => agent.agent != null && agent.agent !== 'claude' && agent.agent !== 'codex'
+
+/** Read from `agents.list`, never from the worker's `statuses`: the list is Orca's current state, so nothing old can outlive it. */
+const isWaiting = (agent: Agent) => agent.state === 'blocked' || agent.state === 'waiting'
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -106,6 +118,8 @@ export const RELOAD_MS = 250
 /** The storage key of the snoozes, apart from the state: `"<sessionId>:<rowId>"` to the time (ms) each one ends. */
 const SNOOZES = 'snoozes'
 type Snoozes = Record<string, number>
+/** The storage key of the panel's mute button: true while it stops the notices. */
+const MUTED = 'muted'
 
 /** Whether `path` is `folder` or inside it, by whole path parts: `/a/b` holds `/a/b/c`, not `/a/bc`. */
 function holds(folder: string, path: string): boolean {
@@ -219,11 +233,13 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     void deps.clock.sleep(RELOAD_MS).then(() => {
       reloading = false
       orca.panels.post('inbox.changed', {})
+      void updateBar()
     })
   }
 
   orca.events.on('agent.status.changed', async event => {
     reloadSoon()
+    bots.refresh(BOTS_WAIT_MS)
     // Spec step 2: the main agent's state, not the combined one; an older Orca has only `state`.
     const terminalId = event.terminalId
     if (!terminalId) return
@@ -245,6 +261,16 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     const sessionId = tracker.state().terminals[terminalId]?.sessionId
     if (sessionId) void readPlan(sessionId).catch(e => log(`plan: ${message(e)}`))
     void tracker.done(terminalId).catch(e => log(`done: ${message(e)}`))
+  })
+
+  // Orca sends this for a terminal's rename too: only another workspace changes what the bar counts. With no id there is
+  // no telling, so the bar is counted again.
+  let focused: string | null | undefined
+  orca.events.on('workspace.changed', ({ context }) => {
+    const now = context?.workspaceId ?? null
+    // The first event only gives the current workspace, which the start already counts.
+    if (focused !== undefined && (now === null || now !== focused)) reloadSoon()
+    focused = now
   })
 
   log('start: hooks registered')
@@ -347,8 +373,21 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     // A session that save() evicted keeps no plan.
     for (const id of plans.keys()) if (!tracker.state().sessions[id]) plans.delete(id)
   }
-  const listing = setInterval(() => void listTerminals(), LIST_MS)
+  const listing = setInterval(() => {
+    void listTerminals()
+    // Picks up a snooze that ended.
+    void updateBar()
+  }, LIST_MS)
   listing.unref?.()
+
+  const bots = createBots({
+    clock: deps.clock,
+    orca: (args, timeoutMs) => deps.orca(args, timeoutMs),
+    changed: () => orca.panels.post('inbox.changed', {}),
+    log,
+  })
+  const botPoll = setInterval(() => bots.refresh(0), BOTS_MS)
+  botPoll.unref?.()
 
   const tracker = createTracker({
     storage: deps.store?.(orca.storage, log) ?? orca.storage,
@@ -360,6 +399,19 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     model: deps.model,
     log,
     changed: reloadSoon,
+    added: (sessionId, ids) => notices.add(sessionId, ids),
+  })
+  const isMuted = async () => (await orca.storage.get(MUTED)) === true
+  const notices = createNotices({
+    clock: deps.clock,
+    openRow: async (sessionId, id) => {
+      const { live } = await readSnoozes()
+      const item = tracker.state().sessions[sessionId]?.ledger.items.find(i => i.id === id)
+      return item && live[`${sessionId}:${id}`] === undefined ? { kind: item.kind, text: item.ask } : null
+    },
+    isMuted,
+    send: async notice => ((await orca.host.call('notifications.show', notice)) as { delivered: boolean }).delivered,
+    log,
   })
   const presses = createPresses({
     state: () => tracker.state(),
@@ -380,6 +432,14 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     .start(listTerminals)
     .catch(e => log(`start: ${message(e)}`))
 
+  /** The snoozes that have not ended, and how many are saved in all. It only reads. */
+  async function readSnoozes(): Promise<{ live: Snoozes; saved: number }> {
+    const raw = await orca.storage.get(SNOOZES)
+    const saved = Object.entries(raw !== null && typeof raw === 'object' ? raw : {})
+    const now = deps.clock.now()
+    return { live: Object.fromEntries(saved.filter((e): e is [string, number] => typeof e[1] === 'number' && e[1] > now)), saved: saved.length }
+  }
+
   /**
    * The snoozes that have not ended, after `change` when given. Ended ones are dropped from storage as they are read.
    * One read or change at a time, so two snoozes at once both save.
@@ -387,12 +447,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
   let snoozing: Promise<unknown> = Promise.resolve()
   function snoozes(change?: (live: Snoozes) => Snoozes): Promise<Snoozes> {
     const run = snoozing.then(async () => {
-      const raw = await orca.storage.get(SNOOZES)
-      const saved = Object.entries(raw !== null && typeof raw === 'object' ? raw : {})
-      const now = deps.clock.now()
-      const live: Snoozes = Object.fromEntries(saved.filter((e): e is [string, number] => typeof e[1] === 'number' && e[1] > now))
+      const { live, saved } = await readSnoozes()
       const next = change ? change(live) : live
-      if (change || saved.length !== Object.keys(live).length) await orca.storage.set(SNOOZES, next)
+      if (change || saved !== Object.keys(live).length) await orca.storage.set(SNOOZES, next)
       return next
     })
     snoozing = run.catch(() => undefined)
@@ -515,6 +572,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     state: () => tracker.state(),
     edit: (id, change, opts) => tracker.edit(id, change, opts),
     now: () => deps.clock.now(),
+    added: (sessionId, ids) => notices.add(sessionId, ids),
     planNote: async id => {
       const read = await readPlan(id)
       return read ? planNote(read.path, read.plan) : null
@@ -562,74 +620,118 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
       })
     : Promise.resolve(null)
 
-  orca.panels.handle('inbox.view', async (): Promise<InboxView> => {
-    await ready
-    const { agents } = (await orca.host.call('agents.list', {})) as { agents: Agent[] }
-    const state = tracker.state()
-    const sections: InboxSection[] = []
+  /**
+   * Pairs each entry of `agents.list` with its session. The panel and the status bar both count from it, so it only reads.
+   * A Codex launch with no thread yet has an empty session and `isLaunch`.
+   */
+  function sectionsOf(agents: Agent[], state: CurrentState) {
+    const sections: { agent: Agent; terminalId: string; sessionId: string; session: SessionState; isLaunch: boolean }[] = []
     const others: OtherAgent[] = []
     let untracked = 0
-    let unread = 0
-    const snoozed = await snoozes().catch(e => (log(`snooze: could not read: ${message(e)}`), {} as Snoozes))
-    const snoozedIn = (sessionId: string) =>
-      Object.fromEntries(Object.entries(snoozed).filter(([key]) => key.startsWith(`${sessionId}:`)).map(([key, end]) => [key.slice(sessionId.length + 1), end]))
     // Orca gives one entry per status, and two statuses can resolve to one terminal: the newest entry comes first and
     // stands for the terminal, so a section and its unread turns count once.
     const seen = new Set<string>()
     for (const [n, agent] of agents.entries()) {
-      if (agent.terminalId) {
-        if (seen.has(agent.terminalId)) continue
-        seen.add(agent.terminalId)
+      const { terminalId } = agent
+      if (terminalId) {
+        if (seen.has(terminalId)) continue
+        seen.add(terminalId)
       }
+      const other = (title: string, name: string | null, reason?: OtherAgent['reason']) =>
+        others.push({ key: terminalId ?? `agent-${n}`, terminalId, title: agent.title ?? title, waiting: isWaiting(agent), ...(name ? { agent: name } : {}), ...(reason ? { reason } : {}) })
+      const sessionId = terminalId ? state.terminals[terminalId]?.sessionId : undefined
+      const session = sessionId ? state.sessions[sessionId] : undefined
+      const launch = terminalId ? codexLaunches.get(terminalId) : undefined
       if (isOther(agent)) {
         const name = agent.agent ?? ''
-        others.push({ key: agent.terminalId ?? `agent-${n}`, title: agent.title ?? name.charAt(0).toUpperCase() + name.slice(1), agent: name })
-        continue
-      }
-      const sessionId = agent.terminalId ? state.terminals[agent.terminalId]?.sessionId : undefined
-      const s = sessionId ? state.sessions[sessionId] : undefined
-      if (!agent.terminalId || !sessionId || !s) {
-        if (agent.agent === 'codex') {
-          const launch = agent.terminalId ? codexLaunches.get(agent.terminalId) : undefined
-          if (agent.terminalId && launch?.kind === 'tracked') {
-            const blank = emptySession(launch.at)
-            sections.push({
-              terminalId: agent.terminalId, sessionId: `codex-launch:${agent.terminalId}`,
-              title: agent.title ?? 'Codex', agent: 'codex', trustHook: true,
-              drawn: '', lastActivity: launch.at, plan: null, planError: null, goal: null, tools: true, snoozed: {},
-              ...labelledRows(blank, deps.clock.now()),
-            })
-          } else others.push({ key: agent.terminalId ?? `agent-${n}`, title: agent.title ?? 'Codex', agent: 'codex',
-            ...(launch?.kind === 'skipped' ? { reason: 'launch-skipped' as const }
-              : codexLaunchWithoutTerminal ? { reason: 'launch-unmatched' as const } : {}) })
-          continue
-        }
-        untracked += 1
-        continue
-      }
+        other(name.charAt(0).toUpperCase() + name.slice(1), name)
+      } else if (terminalId && sessionId && session) {
+        sections.push({ agent, terminalId, sessionId, session, isLaunch: false })
+      } else if (agent.agent === 'codex') {
+        if (terminalId && launch?.kind === 'tracked')
+          sections.push({ agent, terminalId, sessionId: `codex-launch:${terminalId}`, session: { ...emptySession(launch.at), agent: 'codex' }, isLaunch: true })
+        else other('Codex', 'codex', launch?.kind === 'skipped' ? 'launch-skipped' : codexLaunchWithoutTerminal ? 'launch-unmatched' : undefined)
+      } else if (agent.agent === null) other('Agent', null)
+      else if (isWaiting(agent)) other('Claude Code', 'claude') // drawn under its own title, and so not counted too
+      else untracked += 1
+    }
+    return { sections, others, untracked }
+  }
+
+  /** One session's snoozed rows, by row id. */
+  const snoozedIn = (snoozed: Snoozes, sessionId: string): Snoozes =>
+    Object.fromEntries(Object.entries(snoozed).filter(([key]) => key.startsWith(`${sessionId}:`)).map(([key, end]) => [key.slice(sessionId.length + 1), end]))
+
+  let barRuns = 0
+  /** The last values sent, as JSON. */
+  let bar = ''
+  /** Shows the panel's total in the status bar. A pure read: it caches no status, saves nothing and reads no plan file. */
+  async function updateBar(): Promise<void> {
+    const run = ++barRuns
+    try {
+      await ready
+      const { agents } = (await orca.host.call('agents.list', {})) as { agents: Agent[] }
+      const { live } = await readSnoozes()
+      // A newer run has newer facts, and sends them.
+      if (run !== barRuns) return
+      const { sections, others } = sectionsOf(agents, tracker.state())
+      const needs = needsOf({
+        sections: sections.map(s => ({ ...nowRows(s.session.ledger), waiting: isWaiting(s.agent), snoozed: snoozedIn(live, s.sessionId) })),
+        others,
+      }, deps.clock.now())
+      const text = headline(needs)
+      const item = text === null
+        ? { id: 'needs-you', visible: false }
+        : { id: 'needs-you', visible: true, icon: 'bell' as const, tone: 'warning' as const, text: String(total(needs)), tooltip: text }
+      const next = JSON.stringify(item)
+      if (next === bar) return
+      bar = next
+      await orca.host.call('statusBar.update', item).catch(e => {
+        if (bar === next) bar = ''
+        throw e
+      })
+    } catch (e) {
+      log(`status bar: ${message(e)}`)
+    }
+  }
+  void updateBar()
+
+  orca.panels.handle('inbox.view', async (): Promise<InboxView> => {
+    // Not awaited: a read takes seconds, and tells the panel when something changed.
+    bots.refresh(0)
+    await ready
+    const { agents } = (await orca.host.call('agents.list', {})) as { agents: Agent[] }
+    const state = tracker.state()
+    const snoozed = await snoozes().catch(e => (log(`snooze: could not read: ${message(e)}`), {} as Snoozes))
+    const muted = await isMuted().catch(e => (log(`mute: could not read: ${message(e)}`), false))
+    const paired = sectionsOf(agents, state)
+    const sections: InboxSection[] = []
+    let unread = 0
+    for (const { agent, terminalId, sessionId, session: s, isLaunch } of paired.sections) {
       // Prefer the main agent's state when the host reports both.
       const mainState = agent.mainAgent?.state ?? agent.state
-      if (!statuses.has(agent.terminalId) && STATES.includes(mainState)) statuses.set(agent.terminalId, mainState as TerminalStatus)
+      if (!isLaunch && !statuses.has(terminalId) && STATES.includes(mainState)) statuses.set(terminalId, mainState as TerminalStatus)
       unread += s.unread
-      const { plan, error: planError, goal } = plans.get(sessionId) ?? (await readPlan(sessionId)) ?? { plan: null, error: null, goal: null }
-      const pane = state.panes[state.terminals[agent.terminalId]?.paneKey ?? '']
+      const { plan, error: planError, goal } = (!isLaunch && (plans.get(sessionId) ?? (await readPlan(sessionId)))) || { plan: null, error: null, goal: null }
+      const pane = state.panes[state.terminals[terminalId]?.paneKey ?? '']
       sections.push({
-        terminalId: agent.terminalId,
+        terminalId,
         sessionId,
         title: agent.title ?? (s.agent === 'codex' ? 'Codex' : 'Claude Code'),
         ...(s.agent === 'codex' ? { agent: 'codex' as const, trustHook: pane?.threadId !== sessionId || !pane.promptHookSeen } : {}),
-        drawn: drawnToken(s),
+        waiting: isWaiting(agent),
+        drawn: isLaunch ? '' : drawnToken(s),
         lastActivity: s.touchedAt,
         plan,
         planError,
         goal,
         tools: s.tools,
-        snoozed: snoozedIn(sessionId),
+        snoozed: snoozedIn(snoozed, sessionId),
         ...labelledRows(s, deps.clock.now()),
       })
     }
     sections.sort((a, b) => b.lastActivity - a.lastActivity)
-    return { sections, others, untracked, unread }
+    return { sections, others: paired.others, untracked: paired.untracked, unread, muted, bots: bots.view() }
   })
 
   orca.panels.handle('inbox.copy', async ({ text }: { text: string }): Promise<CopyOutcome> => {
@@ -667,6 +769,25 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     }
   })
 
+  orca.panels.handle('inbox.focusTerminal', async ({ terminalId }: { terminalId: string }): Promise<FocusOutcome> => {
+    try {
+      const { focused } = (await orca.host.call('terminal.focus', { terminalId })) as { focused: boolean }
+      return focused ? { ok: true } : { ok: false, error: 'Orca did not move to the terminal' }
+    } catch (e) {
+      log(`focus: ${message(e)}`)
+      return { ok: false, error: message(e) }
+    }
+  })
+
+  orca.panels.handle('inbox.openBotChat', async ({ botId, chatId }: { botId: string; chatId: string }): Promise<OpenBotChatOutcome> => {
+    const rows = bots.view()?.bots.find(b => b.id === botId)?.rows ?? []
+    if (typeof chatId !== 'string' || !rows.some(r => r.chatId === chatId)) return { ok: false, error: 'This chat is not in the list any more' }
+    const reply = await deps.orca(['bot', 'chats', 'open', chatId, '--bot', botId, '--focus'], OPEN_CHAT_MS)
+    if (reply.kind === 'ok') return { ok: true }
+    log(`bots: could not open a chat of ${botId}: ${reply.error}`)
+    return { ok: false, error: reply.error }
+  })
+
   // Only the panel reads a snooze: the agent's `inbox:` text still lists the row as open.
   orca.panels.handle('inbox.snooze', async ({ sessionId, id, until }: { sessionId: string; id: string; until: number }): Promise<SnoozeOutcome> => {
     if (typeof sessionId !== 'string' || typeof id !== 'string' || typeof until !== 'number' || !(until > deps.clock.now()))
@@ -674,9 +795,21 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     try {
       await snoozes(live => ({ ...live, [`${sessionId}:${id}`]: until }))
       orca.panels.post('inbox.changed', {})
+      void updateBar()
       return { ok: true }
     } catch (e) {
       log(`snooze: ${message(e)}`)
+      return { ok: false, error: message(e) }
+    }
+  })
+
+  orca.panels.handle('inbox.mute', async ({ muted }: { muted: boolean }): Promise<MuteOutcome> => {
+    try {
+      await orca.storage.set(MUTED, muted === true)
+      orca.panels.post('inbox.changed', {})
+      return { ok: true }
+    } catch (e) {
+      log(`mute: ${message(e)}`)
       return { ok: false, error: message(e) }
     }
   })
@@ -769,6 +902,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps): { listening
     /** Closes the socket and removes its file. */
     async close(): Promise<void> {
       clearInterval(listing)
+      clearInterval(botPoll)
+      bots.close()
+      notices.close()
       const s = await server
       if (!s) return
       await new Promise<void>(resolve => s.close(() => resolve()))
@@ -801,7 +937,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     readFrom: readFromOrNull,
     listDirs,
     copy: text => copyToClipboard(text),
-    orca: args => runOrca(args),
+    orca: (args, timeoutMs) => runOrca(args, { timeoutMs }),
     tools: liveTools(process.env),
     store: liveStore(process.env),
   })

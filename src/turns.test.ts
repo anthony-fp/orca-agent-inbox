@@ -454,6 +454,9 @@ describe('save keeps the stored state small', () => {
     const tracker = createTracker({ storage, clock: fakeClock().clock, read: async () => null, model: fakeModel().model, log: m => logs.push(m) })
     await tracker.start()
     await tracker.markPaneLaunch('pane-1', 5)
+    await tracker.track(T, S)
+    await assert.rejects(tracker.edit(S, s => ({ ...s, unread: 1 }), { undoOnFail: true }), /newer version/)
+    assert.equal(tracker.state().sessions[S].unread, 0, 'the refused edit is not in memory')
     assert.deepEqual(storage.saved(), stored)
     assert.deepEqual(logs, ['turns: stored state version 4 is newer than this plugin'])
   })
@@ -1018,5 +1021,54 @@ describe('failed writes', () => {
     await next.tracker.edit(S, record(out), { undoOnFail: true })
     assert.match(out.result ?? '', /^Recorded\./)
     assert.equal(next.tracker.state().sessions[S].ledger.items.length, 1)
+  })
+})
+
+describe('added', () => {
+  const S2 = 'session-2'
+  /** A tracker whose model adds one row to S. `write` runs before each write that holds the row. */
+  async function adding(write: () => Promise<void>, initial: unknown = null) {
+    const time = fakeClock()
+    const added: [string, string[]][] = []
+    const storage = {
+      get: async () => initial,
+      set: async (_key: string, value: unknown) => {
+        if ((value as State).sessions[S]?.ledger.items.length) await write()
+      },
+    }
+    const tracker = createTracker({
+      storage, clock: time.clock, read: async id => (id === S ? Buffer.from(turn(1)) : null), model: fakeModel().model,
+      added: (id, ids) => void added.push([id, ids]),
+    })
+    await tracker.start()
+    await tracker.track(T, S)
+    await tracker.track('terminal-2', S2)
+    void tracker.done(T)
+    await time.run()
+    assert.deepEqual(tracker.state().sessions[S].ledger.items.map(i => i.ask), [ASKS[0]])
+    return { tracker, time, added }
+  }
+
+  test("runs once the model update's own save resolves, and not before", async () => {
+    let release = () => {}
+    const t = await adding(() => new Promise(done => { release = done }))
+    assert.deepEqual(t.added, [])
+    release()
+    await t.time.run()
+    assert.deepEqual(t.added, [[S, ['i1']]])
+  })
+
+  test('a save that rejects never calls it, also when a save of another session then writes the row', async () => {
+    let fails = true
+    const t = await adding(async () => { if (fails) throw new Error('disk full') })
+    fails = false
+    await t.tracker.edit(S2, s => ({ ...s, cwd: '/w' }))
+    await t.time.run()
+    assert.deepEqual(t.added, [])
+  })
+
+  test('read-only mode does not call it', async () => {
+    const t = await adding(async () => assert.fail('no write in read-only mode'), { version: 4, sessions: {} })
+    assert.deepEqual(t.added, [])
   })
 })

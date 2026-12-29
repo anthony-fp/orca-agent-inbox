@@ -71,13 +71,13 @@ export function readReply(stdout: string): OrcaReply | null {
   return { kind: 'error', error }
 }
 
-/** Runs `orca <args> --json` with a 60 s timeout. It never throws. */
+/** Runs `orca <args> --json`. It never throws. */
 export function runOrca(
   args: string[],
-  { execFile = nodeExecFile as unknown as OrcaExecFile, at = LOCAL }: { execFile?: OrcaExecFile; at?: OrcaEnv } = {},
+  { execFile = nodeExecFile as unknown as OrcaExecFile, at = LOCAL, timeoutMs = ORCA_TIMEOUT_MS }: { execFile?: OrcaExecFile; at?: OrcaEnv; timeoutMs?: number } = {},
 ): Promise<OrcaReply> {
   return new Promise(resolve => {
-    const options = { timeout: ORCA_TIMEOUT_MS, maxBuffer: 32 * 1024 * 1024, windowsHide: true as const, env: { ...at.env, PATH: searchPath(at) } }
+    const options = { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, windowsHide: true as const, env: { ...at.env, PATH: searchPath(at) } }
     try {
       execFile(orcaBinary(at), [...args, '--json'], options, (error, stdout, stderr) => {
         // No binary: nothing ran.
@@ -85,7 +85,7 @@ export function runOrca(
         const reply = readReply(String(stdout))
         if (reply) return resolve(reply)
         // A timeout, a crash or text that is not Orca's JSON: the CLI may have done its work.
-        const why = error?.killed ? 'no answer in 60 s' : String(stderr).trim() || error?.message || 'no answer'
+        const why = error?.killed ? `no answer in ${timeoutMs / 1000} s` : String(stderr).trim() || error?.message || 'no answer'
         resolve({ kind: 'uncertain', error: why, operationId: null })
       })
     } catch (e) {

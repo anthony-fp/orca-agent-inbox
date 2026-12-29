@@ -11,7 +11,7 @@ permissions:
 
 env:
   # The Orca commit whose validator checks this plugin. Bump it on purpose, as stablyai/orca-plugins does.
-  ORCA_REF: 239e17f84fc920bc2be62b6a73336dc57fc0150b
+  ORCA_REF: c5ec58c36a9a914e56abd73b93273a5717efbe80
 
 jobs:
   validate:
@@ -50,7 +50,7 @@ jobs:
           pnpm run build:packages
 
       # No Orca script writes .orca/types. `orca plugin types` copies these committed files
-      # (src/cli/plugin-authoring/plugin-type-files.ts at ORCA_REF); this step does the same copy.
+      # (src/cli/plugins/authoring/plugin-type-files.ts at ORCA_REF); this step does the same copy.
       - name: Write Orca plugin typings
         working-directory: orca/resources/plugins
         run: |

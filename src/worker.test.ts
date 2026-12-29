@@ -1,10 +1,12 @@
 // Runs src/worker.ts's createWorker(orca) over a mock host, with a fake clock, a fake file system and a fake model.
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import { mock } from 'node:test'
 import { EMPTY, applyUpdate, parseReply } from './core/ledger'
 import type { ModelResult } from './model'
 import type { OrcaReply } from './orca-cli'
 import type { Finding, Item } from './core/types'
 import { planPath } from './core/plan'
+import { headline, needsOf } from './needs'
 import { drawnToken } from './presses'
 import { emptySession, type CurrentState, type State } from './state'
 import { fakeClock } from './test-clock'
@@ -40,20 +42,24 @@ const openLedger = () => {
   return applyUpdate(EMPTY, u, 0, 1)
 }
 
-async function setup(opts: { state?: State; storage?: Record<string, unknown>; files?: Record<string, string>; unreadable?: string[]; agents?: unknown[]; copyFails?: boolean; list?: unknown[]; truncated?: boolean; socket?: string; clockAt?: number; orca?: (args: string[]) => Promise<OrcaReply>; terminals?: string[] | OrcaReply; rejects?: (value: unknown) => boolean; codexRollout?: (home: string, threadId: string) => Promise<{ path: string; cwd: string } | null>; store?: WorkerDeps['store'] } = {}) {
+async function setup(opts: { state?: State; storage?: Record<string, unknown>; files?: Record<string, string>; unreadable?: string[]; agents?: unknown[] | (() => unknown); copyFails?: boolean; focus?: unknown; bar?: unknown; list?: unknown[]; truncated?: boolean; socket?: string; clockAt?: number; orca?: (args: string[], timeoutMs?: number) => Promise<OrcaReply>; bots?: (args: string[]) => OrcaReply | Promise<OrcaReply>; terminals?: string[] | OrcaReply; rejects?: (value: unknown) => boolean; codexRollout?: (home: string, threadId: string) => Promise<{ path: string; cwd: string } | null>; store?: WorkerDeps['store'] } = {}) {
   const time = fakeClock(opts.clockAt ?? 100 * DAY)
   const files = new Map(Object.entries(opts.files ?? {}))
   const reads: string[] = []
   const models: string[] = []
   const copied: string[] = []
   const orcaRuns: string[][] = []
+  const botReads: string[][] = []
   const host = mockHost({
     storage: { ...(opts.state ? { state: opts.state } : {}), ...opts.storage },
     results: {
       'workspace.list': { workspaces: opts.list ?? [WS], truncated: opts.truncated ?? false },
       'editor.open': { opened: true },
-      'agents.list': { agents: opts.agents ?? [] },
+      'agents.list': typeof opts.agents === 'function' ? opts.agents : { agents: opts.agents ?? [] },
       'terminal.sendText': { accepted: true },
+      'terminal.focus': opts.focus ?? { focused: true },
+      'statusBar.update': opts.bar ?? { ok: true },
+      'notifications.show': { delivered: true },
     },
   })
   const deps = {
@@ -64,14 +70,19 @@ async function setup(opts: { state?: State; storage?: Record<string, unknown>; f
       if (opts.copyFails) throw new Error('no clipboard command on this system')
       copied.push(text)
     },
-    orca: async (args: string[]): Promise<OrcaReply> => {
+    orca: async (args: string[], timeoutMs?: number): Promise<OrcaReply> => {
       // The terminal list for liveness: every live handle, in every workspace. Not counted in orcaRuns.
       if (args[0] === 'terminal' && args[1] === 'list') {
         const listed = opts.terminals ?? []
         return Array.isArray(listed) ? { kind: 'ok', result: { terminals: listed.map(handle => ({ handle })), truncated: false } } : listed
       }
+      // The bot reads (src/bots.ts). Not counted in orcaRuns either.
+      if (args[0] === 'bot' && args[1] !== 'chats') {
+        botReads.push(args)
+        return opts.bots ? opts.bots(args) : { kind: 'ok', result: { bots: [] } }
+      }
       orcaRuns.push(args)
-      return opts.orca ? opts.orca(args) : { kind: 'error', error: 'no orca in this test' }
+      return opts.orca ? opts.orca(args, timeoutMs) : { kind: 'error', error: 'no orca in this test' }
     },
     model: async (p: string): Promise<ModelResult> => {
       models.push(p)
@@ -111,7 +122,7 @@ async function setup(opts: { state?: State; storage?: Record<string, unknown>; f
   await made?.listening
   await time.run()
   const saved = () => (host.data() as { storage: Record<string, CurrentState> }).storage.state
-  return { worker, host, time, files, reads, models, saved, copied, orcaRuns, close: () => made?.close() }
+  return { worker, host, time, files, reads, models, saved, copied, orcaRuns, botReads, close: () => made?.close() }
 }
 
 const launch = (command: string, over: Record<string, unknown> = {}) => ({
@@ -561,7 +572,7 @@ test('three saves in one tick post inbox.changed once, 250 ms later', async () =
   try {
     const posts = () => t.worker.posts.filter(p => p.event === 'inbox.changed').length
     const before = posts()
-    const record = (ask_: string) => ask(socket, { type: 'record', sessionId: S, args: { kind: 'question', ask: ask_, options: ['Yes', 'No'] } }, 2000)
+    const record = (text: string) => ask(socket, { type: 'record', sessionId: S, args: { kind: 'question', ask: text, options: ['Yes', 'No'] } }, 2000)
     for (const answer of await Promise.all(['One?', 'Two?', 'Three?'].map(record))) assert.match(JSON.stringify(answer), /Recorded/)
     assert.equal(t.saved().sessions[S].ledger.items.length, 3)
     assert.equal(posts(), before)
@@ -802,6 +813,7 @@ test('inbox.view: one section per tracked agent, newest first, with the untracke
         planError: null,
         goal: null,
         tools: true,
+        waiting: false,
         snoozed: {},
       },
       {
@@ -818,13 +830,16 @@ test('inbox.view: one section per tracked agent, newest first, with the untracke
         planError: null,
         goal: null,
         tools: true,
+        waiting: false,
         snoozed: {},
       },
     ],
     // The Codex agent gets its untracked note; the count covers only Claude agents.
-    others: [{ key: 'agent-3', title: 'Codex', agent: 'codex' }],
+    others: [{ key: 'agent-3', terminalId: null, title: 'Codex', agent: 'codex', waiting: false }],
     untracked: 1,
     unread: 1,
+    muted: false,
+    bots: null,
   })
 
   // agents.list's `done` lets a press go after a worker restart, before any status event.
@@ -983,18 +998,20 @@ test('inbox.view: Codex agents without a seen launch get the untracked section',
   assert.deepEqual(view, {
     sections: [],
     others: [
-      { key: 'term-5', title: 'Codex: review', agent: 'codex' },
-      { key: 'term-6', title: 'Codex', agent: 'codex' },
+      { key: 'term-5', terminalId: 'term-5', title: 'Codex: review', agent: 'codex', waiting: false },
+      { key: 'term-6', terminalId: 'term-6', title: 'Codex', agent: 'codex', waiting: false },
     ],
     untracked: 0,
     unread: 0,
+    muted: false,
+    bots: null,
   })
   await t.worker.deactivate()
 })
 
 test('inbox.view: a Codex launch has a hook-trust section before its first thread signal', async () => {
   const socket = join(mkdtempSync(join(tmpdir(), 'oai-')), 'w.sock')
-  const t = await setup({ socket, agents: [{ terminalId: 'term-1', title: 'Codex', agent: 'codex', state: 'working', stateStartedAt: 1 }] })
+  const t = await setup({ socket, agents: [{ terminalId: 'term-1', title: 'Codex', agent: 'codex', state: 'waiting', stateStartedAt: 1 }] })
   const out = await t.worker.hooks.fire('agent.launch.before', launch('codex', { agent: 'codex' }))
   assert.equal(out.kind, 'continue')
   const view = await t.worker.request('inbox.view', undefined)
@@ -1006,6 +1023,7 @@ test('inbox.view: a Codex launch has a hook-trust section before its first threa
     drawn: '', id: 'i1', action: 'answer', answer: 'Yes' }), { ok: false, refused: 'invalid' })
   await t.close()
   await t.worker.deactivate()
+  assert.equal(view.sections[0].waiting, true)
 })
 
 test('a Codex launch without terminal identity gets an uncertain note until a thread binds', async () => {
@@ -1014,9 +1032,9 @@ test('a Codex launch without terminal identity gets an uncertain note until a th
   await t.worker.hooks.fire('agent.launch.before', launch('codex', { agent: 'codex', terminalId: undefined }))
   const view = await t.worker.request('inbox.view', undefined)
   assert.deepEqual(view.sections, [])
-  assert.deepEqual(view.others, [{ key: 'term-1', title: 'Codex', agent: 'codex', reason: 'launch-unmatched' }])
   await t.close()
   await t.worker.deactivate()
+  assert.deepEqual(view.others, [{ key: 'term-1', terminalId: 'term-1', title: 'Codex', agent: 'codex', waiting: false, reason: 'launch-unmatched' }])
 })
 
 test('inbox.view: a tracked Codex thread has Claude-shaped rows and clears hook-trust after a prompt', async () => {
@@ -1059,6 +1077,63 @@ for (const main of ['working', 'blocked', 'waiting', 'done'] as const) {
   })
 }
 
+const tracked = (): State => ({ version: 1, terminals: { 'term-1': { sessionId: S } }, sessions: { [S]: emptySession(100 * DAY) } })
+const listed = (state: string, over: Record<string, unknown> = {}) => ({ terminalId: 'term-1', title: 'Fixer', agent: 'claude', state, stateStartedAt: 1, ...over })
+
+test('a waiting agent in agents.list marks its section, after an older working event', async () => {
+  for (const [state, waiting] of [['blocked', true], ['waiting', true], ['working', false], ['done', false]] as const) {
+    const t = await setup({ state: tracked(), agents: [listed(state)] })
+    await t.worker.emit('agent.status.changed', status('working'))
+    assert.equal((await t.worker.request('inbox.view', undefined)).sections[0].waiting, waiting, state)
+    await t.worker.deactivate()
+  }
+})
+
+test('two entries for one terminal: the first one decides', async () => {
+  for (const [first, second, waiting] of [['working', 'blocked', false], ['blocked', 'working', true]] as const) {
+    const t = await setup({ state: tracked(), agents: [listed(first, { stateStartedAt: 2 }), listed(second)] })
+    const { sections } = await t.worker.request('inbox.view', undefined)
+    assert.deepEqual(sections.map((s: { waiting: boolean }) => s.waiting), [waiting])
+    await t.worker.deactivate()
+  }
+})
+
+test('a waiting agent the plugin does not track is marked too', async () => {
+  const t = await setup({ agents: [
+    listed('blocked', { terminalId: 'term-7', title: 'Gemini', agent: 'gemini' }),
+    listed('waiting', { terminalId: null, title: null, agent: 'codex' }),
+  ] })
+  assert.deepEqual((await t.worker.request('inbox.view', undefined)).others, [
+    { key: 'term-7', terminalId: 'term-7', title: 'Gemini', agent: 'gemini', waiting: true },
+    { key: 'agent-1', terminalId: null, title: 'Codex', agent: 'codex', waiting: true },
+  ])
+  await t.worker.deactivate()
+})
+
+test('an agent whose kind Orca gives as null keeps its tracked section and counts; an untracked one has a title', async () => {
+  const t = await setup({ state: withQuestion(), agents: [listed('done', { agent: null }), listed('blocked', { agent: null, terminalId: 'term-7', title: null })] })
+  const view = await t.worker.request('inbox.view', undefined)
+  assert.deepEqual(view.sections.map((s: { questions: unknown[] }) => s.questions.length), [1])
+  assert.deepEqual(view.others, [{ key: 'term-7', terminalId: 'term-7', title: 'Agent', waiting: true }])
+  assert.deepEqual(t.host.callsOf('statusBar.update'), [SHOWN('2', '1 agent needs you · 1 question')])
+  await t.worker.deactivate()
+})
+
+test('an untracked Claude agent that waits is in others and not in the untracked count; a quiet one only counts', async () => {
+  const t = await setup({ agents: [
+    listed('waiting', { terminalId: 'term-7', title: 'Typed by hand' }),
+    listed('blocked', { terminalId: null, title: null }),
+    listed('done', { terminalId: 'term-8' }),
+  ] })
+  const view = await t.worker.request('inbox.view', undefined)
+  assert.deepEqual(view.others, [
+    { key: 'term-7', terminalId: 'term-7', title: 'Typed by hand', agent: 'claude', waiting: true },
+    { key: 'agent-1', terminalId: null, title: 'Claude Code', agent: 'claude', waiting: true },
+  ])
+  assert.equal(view.untracked, 1)
+  await t.worker.deactivate()
+})
+
 test('a launch that got no tools marks its session, and its section says so', async () => {
   const t = await setup({ agents: [{ terminalId: 'term-1', title: 'Fixer', agent: 'claude', state: 'done', stateStartedAt: 1 }] })
   // No socket in the test (`tools: null`), so every launch here gets no tools, as one that sets its own --settings does.
@@ -1067,6 +1142,356 @@ test('a launch that got no tools marks its session, and its section says so', as
   const view = await t.worker.request('inbox.view', undefined)
   assert.equal(view.sections[0].tools, false)
   assert.deepEqual(view.sections[0].findings, NO_FINDINGS)
+  await t.worker.deactivate()
+})
+
+const SHOWN = (text: string, tooltip: string) => ({ id: 'needs-you', visible: true, icon: 'bell', tone: 'warning', text, tooltip })
+const HIDDEN = { id: 'needs-you', visible: false }
+const withQuestion = (): State => ({ ...tracked(), sessions: { [S]: { ...emptySession(100 * DAY), ledger: openLedger() } } })
+/** A status change, then its reload 250 ms later. */
+async function reload(t: Awaited<ReturnType<typeof setup>>, state = 'working') {
+  await t.worker.emit('agent.status.changed', status(state))
+  await t.time.run(t.time.now() + RELOAD_MS)
+}
+
+test('the status bar shows the total and the headline of the panel, once per change, and hides at zero', async () => {
+  let agents = [listed('blocked'), listed('waiting', { terminalId: null, title: null })]
+  const t = await setup({ state: withQuestion(), agents: () => ({ agents }) })
+  const bar = () => t.host.callsOf('statusBar.update')
+  assert.deepEqual(bar(), [SHOWN('3', '2 agents need you · 1 question')], 'at start')
+  assert.equal(headline(needsOf(await t.worker.request('inbox.view', undefined), t.time.now())), '2 agents need you · 1 question')
+  await reload(t)
+  assert.equal(bar().length, 1, 'the same total sends nothing')
+  agents = []
+  await reload(t)
+  assert.deepEqual(bar().slice(1), [HIDDEN])
+  await t.worker.deactivate()
+})
+
+test('a snooze takes its row off the status bar at once', async () => {
+  const state = withQuestion()
+  const t = await setup({ state, agents: [listed('done')] })
+  await t.worker.request('inbox.snooze', { sessionId: S, id: state.sessions[S].ledger.items[0].id, until: t.time.now() + DAY })
+  await t.time.run()
+  assert.deepEqual(t.host.callsOf('statusBar.update'), [SHOWN('1', '1 question'), HIDDEN])
+  await t.worker.deactivate()
+})
+
+test('the 60 s timer puts a row back in the status bar once its snooze ends', async () => {
+  mock.timers.enable({ apis: ['setInterval'] })
+  try {
+    const state = withQuestion()
+    const end = 100 * DAY + 1000
+    const t = await setup({ state, agents: [listed('done')], storage: { snoozes: { [`${S}:${state.sessions[S].ledger.items[0].id}`]: end } } })
+    await t.time.run(end)
+    mock.timers.tick(60_000)
+    await t.time.run()
+    assert.deepEqual(t.host.callsOf('statusBar.update'), [HIDDEN, SHOWN('1', '1 question')])
+    await t.close()
+    await t.worker.deactivate()
+  } finally {
+    mock.timers.reset()
+  }
+})
+
+test('a workspace change updates the status bar; a terminal rename does not', async () => {
+  let lists = 0
+  const t = await setup({ agents: () => (lists++, { agents: [] }) })
+  const change = async (context: Record<string, unknown>) => {
+    const before = lists
+    await t.worker.emit('workspace.changed', { context: { branch: 'main', displayName: 'one', terminals: [], ...context } })
+    await t.time.run(t.time.now() + RELOAD_MS)
+    return lists - before
+  }
+  await change({ workspaceId: 'ws-1' })
+  assert.equal(await change({ workspaceId: 'ws-1', terminals: [{ id: 'term-1', title: 'New name' }] }), 0)
+  assert.equal(await change({ workspaceId: 'ws-2' }), 1)
+  await t.worker.deactivate()
+})
+
+test('a workspace change with no id always updates the status bar', async () => {
+  let agents: unknown[] = [listed('blocked')]
+  const t = await setup({ agents: () => ({ agents }) })
+  const change = async (context: Record<string, unknown>) => {
+    await t.worker.emit('workspace.changed', { context: { branch: 'main', displayName: 'one', terminals: [], ...context } })
+    await t.time.run(t.time.now() + RELOAD_MS)
+    return t.host.callsOf('statusBar.update').at(-1)
+  }
+  assert.deepEqual(await change({}), SHOWN('1', '1 agent needs you'))
+  agents = []
+  assert.deepEqual(await change({}), HIDDEN, 'the same name and branch')
+  agents = [listed('blocked')]
+  assert.deepEqual(await change({ workspaceId: 'ws-2' }), SHOWN('1', '1 agent needs you'), 'the first id after none')
+  await t.worker.deactivate()
+})
+
+test('a failed status bar update still tells the panel, and the next reload sends the update again', async () => {
+  let fails = true
+  const t = await setup({ agents: [listed('blocked')], bar: () => { if (fails) throw hostError('action_failed', 'no bar'); return { ok: true } } })
+  const posts = t.worker.posts.length
+  fails = false
+  await reload(t)
+  assert.ok(t.worker.posts.slice(posts).some(p => p.event === 'inbox.changed'))
+  assert.equal(t.host.callsOf('statusBar.update').length, 2)
+  await t.worker.deactivate()
+})
+
+test('the status bar only reads: it caches no status for a press, and an ended snooze stays in storage', async () => {
+  const state = withQuestion()
+  const snoozes = { [`${S}:gone`]: 1 }
+  const t = await setup({ state, agents: [listed('done')], storage: { snoozes } })
+  assert.equal(t.host.callsOf('statusBar.update').length, 1)
+  assert.deepEqual((t.host.data() as { storage: Record<string, unknown> }).storage.snoozes, snoozes)
+  const s = t.saved()?.sessions[S] ?? state.sessions[S]
+  const id = s.ledger.items[0].id
+  await t.worker.request('inbox.press', { terminalId: 'term-1', sessionId: S, drawn: drawnToken(s), id, action: 'answer', answer: 'Yes' })
+  await t.time.run(t.time.now() + 30_000)
+  assert.equal(t.saved().sessions[S].presses[id].state, 'sending', 'a cached `done` would make it undelivered after 10 s')
+  await t.worker.deactivate()
+})
+
+test('a slow status bar run that ends after a newer one sends nothing', async () => {
+  const waits: ((agents: unknown[]) => void)[] = []
+  let isSlow = false
+  const t = await setup({ agents: () => (isSlow ? new Promise(done => waits.push(agents => done({ agents }))) : { agents: [] }) })
+  isSlow = true
+  for (const run of [1, 2]) {
+    // Not awaited: the test host waits there for every call that is out.
+    void t.worker.emit('agent.status.changed', status('working'))
+    await t.time.run(t.time.now() + RELOAD_MS)
+    assert.equal(waits.length, run)
+  }
+  waits[1]([listed('blocked'), listed('blocked', { terminalId: 'term-2' })])
+  await t.time.run()
+  waits[0]([listed('blocked')])
+  await t.time.run()
+  assert.deepEqual(t.host.callsOf('statusBar.update'), [HIDDEN, SHOWN('2', '2 agents need you')])
+  await t.worker.deactivate()
+})
+
+const notices = (t: Awaited<ReturnType<typeof setup>>) => t.host.callsOf('notifications.show')
+const newSocket = () => join(mkdtempSync(join(tmpdir(), 'oai-')), 'w.sock')
+const recordRow = (socket: string, text = 'Rename the folder to tools?') =>
+  ask(socket, { type: 'record', sessionId: S, args: { kind: 'question', ask: text, options: ['Yes', 'No'] } }, 2000)
+
+test('a record call sends one notice', async () => {
+  const socket = newSocket()
+  const t = await setup({ socket, state: tracked() })
+  await recordRow(socket)
+  await t.time.run()
+  assert.deepEqual(notices(t), [{ title: '1 new question', body: 'Rename the folder to tools?' }])
+  await t.close()
+  await t.worker.deactivate()
+})
+
+test('a row from the inbox model sends one notice; the model repeating a recorded row sends no second one', async () => {
+  const files = { [FILE]: prompt('p-1', 'Hi') + reply('a-1', 'Rename the folder to tools?') }
+  const model = await setup({ state: tracked(), files })
+  await model.time.run()
+  assert.equal(model.models.length, 1)
+  assert.deepEqual(notices(model), [{ title: '1 new question', body: 'Rename the folder to tools?' }])
+  await model.worker.deactivate()
+
+  const socket = newSocket()
+  const t = await setup({ socket, state: tracked() })
+  await recordRow(socket)
+  t.files.set(FILE, files[FILE])
+  await t.worker.emit('agent.status.changed', status('done'))
+  await t.time.run()
+  assert.equal(t.models.length, 1)
+  assert.equal(t.saved().sessions[S].ledger.items.length, 1)
+  assert.equal(notices(t).length, 1)
+  await t.close()
+  await t.worker.deactivate()
+})
+
+test('a record whose save fails sends no notice', async () => {
+  const socket = newSocket()
+  const t = await setup({ socket, state: tracked(), rejects: v => JSON.stringify(v).includes('Rename the folder') })
+  assert.deepEqual(await recordRow(socket), { error: 'failed' })
+  await t.time.run()
+  assert.deepEqual(notices(t), [])
+  await t.close()
+  await t.worker.deactivate()
+})
+
+test('a worker that lost the state sends no notice', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oai-'))
+  writeFileSync(join(dir, 'state.json'), JSON.stringify({ ...tracked(), version: 3, panes: {}, paneLaunches: {} }))
+  const socket = newSocket()
+  const t = await setup({ socket, store: (backup, log) => fileStore({ dir, backup, log }) })
+  await fileStore({ dir, backup: { get: async () => null, set: async () => undefined }, log: () => undefined }).get('state')
+  assert.deepEqual(await recordRow(socket), { maybeSaved: true })
+  await t.time.run()
+  assert.deepEqual(notices(t), [])
+  await t.close()
+  await t.worker.deactivate()
+})
+
+test('a row that waits when the worker closes sends no notice', async () => {
+  const socket = newSocket()
+  const t = await setup({ socket, state: tracked() })
+  await recordRow(socket)
+  await t.time.run(t.time.now() + 10)
+  await recordRow(socket, 'Upgrade node before Friday?')
+  await t.close()
+  await t.time.run()
+  assert.equal(notices(t).length, 1)
+  await t.worker.deactivate()
+})
+
+test('a restart with open rows sends no notice', async () => {
+  const t = await setup({ state: withQuestion(), agents: [listed('done')] })
+  await reload(t)
+  await t.time.run()
+  assert.deepEqual(notices(t), [])
+  await t.worker.deactivate()
+})
+
+test('a row snoozed while it waits sends no notice', async () => {
+  const socket = newSocket()
+  const t = await setup({ socket, state: tracked() })
+  await recordRow(socket)
+  await t.time.run(t.time.now() + 10)
+  await recordRow(socket, 'Upgrade node before Friday?')
+  const id = t.saved().sessions[S].ledger.items[1].id
+  await t.worker.request('inbox.snooze', { sessionId: S, id, until: t.time.now() + DAY })
+  await t.time.run()
+  assert.equal(notices(t).length, 1)
+  await t.close()
+  await t.worker.deactivate()
+})
+
+test('mute is saved, and stops the notices', async () => {
+  const socket = newSocket()
+  const t = await setup({ socket, state: tracked() })
+  assert.equal((await t.worker.request('inbox.view', undefined)).muted, false)
+  assert.deepEqual(await t.worker.request('inbox.mute', { muted: true }), { ok: true })
+  assert.equal((await t.worker.request('inbox.view', undefined)).muted, true)
+  await recordRow(socket)
+  await t.time.run()
+  assert.deepEqual(notices(t), [])
+  await t.close()
+  await t.worker.deactivate()
+
+  const restarted = await setup({ storage: (t.host.data() as { storage: Record<string, unknown> }).storage })
+  assert.equal((await restarted.worker.request('inbox.view', undefined)).muted, true)
+  assert.deepEqual(await restarted.worker.request('inbox.mute', { muted: false }), { ok: true })
+  assert.equal((await restarted.worker.request('inbox.view', undefined)).muted, false)
+  await restarted.worker.deactivate()
+})
+
+test('inbox.focusTerminal calls terminal.focus', async () => {
+  const t = await setup()
+  assert.deepEqual(await t.worker.request('inbox.focusTerminal', { terminalId: 'term-1' }), { ok: true })
+  assert.deepEqual(t.host.callsOf('terminal.focus'), [{ terminalId: 'term-1' }])
+  await t.worker.deactivate()
+})
+
+test('focused false gives an error, and a thrown error gives its message', async () => {
+  const gone = () => { throw hostError('action_failed', 'No such terminal') }
+  for (const [focus, error] of [[{ focused: false }, 'Orca did not move to the terminal'], [gone, 'No such terminal']] as const) {
+    const t = await setup({ focus })
+    assert.deepEqual(await t.worker.request('inbox.focusTerminal', { terminalId: 'term-1' }), { ok: false, error })
+    await t.worker.deactivate()
+  }
+})
+
+const botItem = (uid: string, over: object = {}) => ({ uid, title: `Bot title ${uid}`, chat: { id: `chat-${uid}` }, question: { text: `Bot question ${uid}?` }, snoozedUntil: null, ...over })
+/** One bot, `ranger`, with these items. */
+const ranger = (items: unknown[]) => (args: string[]): OrcaReply =>
+  ({ kind: 'ok', result: args[1] === 'list' ? { bots: [{ id: 'ranger', name: 'Ranger', paused: false }] } : { items } })
+const changes = (t: Awaited<ReturnType<typeof setup>>) => t.worker.posts.filter(p => p.event === 'inbox.changed').length
+
+test('inbox.view comes back before the first bot read ends, and the read then tells the panel once', async () => {
+  let answer = (_: OrcaReply) => {}
+  const first = new Promise<OrcaReply>(r => (answer = r))
+  const t = await setup({ bots: args => (args[1] === 'list' ? first : ranger([botItem('1')])(args)) })
+  assert.equal((await t.worker.request('inbox.view', undefined)).bots, null)
+  await t.time.run(t.time.now())
+  const before = changes(t)
+  answer(ranger([])(['bot', 'list']))
+  await t.time.run(t.time.now())
+  assert.equal(changes(t), before + 1)
+  const { bots } = await t.worker.request('inbox.view', undefined)
+  assert.deepEqual(bots?.bots[0].rows, [{ key: '1', chatId: 'chat-1', title: 'Bot title 1', asks: [{ question: 'Bot question 1?', options: [] }] }])
+  await t.time.run(t.time.now() + 60_000)
+  assert.equal(t.botReads.length, 4, 'the reload reads once more')
+  assert.equal(changes(t), before + 1, 'and equal rows do not reload the panel again')
+  await t.worker.deactivate()
+})
+
+test('a status change reads the bots after 2 s, and a slow poll reads them each 5 min until close', async () => {
+  mock.timers.enable({ apis: ['setInterval'] })
+  try {
+    const t = await setup({ bots: ranger([]) })
+    assert.equal(t.botReads.length, 0)
+    await t.worker.emit('agent.status.changed', status('working'))
+    await t.time.run(t.time.now() + 1_999)
+    assert.equal(t.botReads.length, 0)
+    await t.time.run(t.time.now() + 1)
+    assert.equal(t.botReads.length, 2)
+    await t.time.run(t.time.now() + 60_000)
+    mock.timers.tick(5 * 60_000)
+    await t.time.run()
+    assert.equal(t.botReads.length, 4)
+    await t.close()
+    mock.timers.tick(5 * 60_000)
+    await t.time.run()
+    assert.equal(t.botReads.length, 4)
+    await t.worker.deactivate()
+  } finally {
+    mock.timers.reset()
+  }
+})
+
+test('a bot read that ends after close tells the panel nothing', async () => {
+  let answer = (_: OrcaReply) => {}
+  const t = await setup({ bots: () => new Promise(r => (answer = r)) })
+  await t.worker.request('inbox.view', undefined)
+  await t.time.run(t.time.now())
+  const before = changes(t)
+  await t.close()
+  answer(ranger([])(['bot', 'list']))
+  await t.time.run()
+  assert.equal(changes(t), before)
+  assert.equal(t.botReads.length, 1, 'no item read starts')
+  await t.worker.deactivate()
+})
+
+test('bot rows send no notice, leave the status bar alone, and are not saved', async () => {
+  const t = await setup({ state: withQuestion(), agents: [listed('done')], bots: ranger([botItem('1')]) })
+  await t.worker.request('inbox.view', undefined)
+  await t.time.run()
+  await reload(t)
+  await t.time.run()
+  assert.equal((await t.worker.request('inbox.view', undefined)).bots?.bots[0].rows.length, 1)
+  assert.deepEqual(notices(t), [])
+  assert.deepEqual(t.host.callsOf('statusBar.update'), [SHOWN('1', '1 question')])
+  assert.doesNotMatch(JSON.stringify(t.host.data()), /Bot (title|question)|Ranger/i)
+  await t.worker.deactivate()
+})
+
+test('inbox.openBotChat opens a chat of the current rows, and says why when Orca does not', async () => {
+  const replies: OrcaReply[] = [
+    { kind: 'ok', result: { focused: true } },
+    { kind: 'error', error: 'Ranger has no chat chat-1' },
+    { kind: 'uncertain', error: 'no answer in 10 s', operationId: null },
+  ]
+  const timeouts: unknown[] = []
+  const t = await setup({ bots: ranger([botItem('1'), botItem('2', { chat: { id: 'chat-2', gone: true } })]), orca: async (_, ms) => (timeouts.push(ms), replies.shift()!) })
+  const press = (botId: string, chatId: string) => t.worker.request('inbox.openBotChat', { botId, chatId })
+  assert.equal((await press('ranger', 'chat-1')).ok, false, 'nothing is read yet')
+  await t.worker.request('inbox.view', undefined)
+  await t.time.run()
+  for (const [botId, chatId] of [['ranger', 'chat-9'], ['ranger', 'chat-2'], ['scout', 'chat-1'], ['ranger', null as never]])
+    assert.deepEqual(await press(botId, chatId), { ok: false, error: 'This chat is not in the list any more' })
+  assert.deepEqual(t.orcaRuns, [])
+  assert.deepEqual(await press('ranger', 'chat-1'), { ok: true })
+  assert.deepEqual(t.orcaRuns, [['bot', 'chats', 'open', 'chat-1', '--bot', 'ranger', '--focus']])
+  assert.deepEqual(await press('ranger', 'chat-1'), { ok: false, error: 'Ranger has no chat chat-1' })
+  assert.deepEqual(await press('ranger', 'chat-1'), { ok: false, error: 'no answer in 10 s' })
+  assert.deepEqual(timeouts, [10_000, 10_000, 10_000])
   await t.worker.deactivate()
 })
 
@@ -1284,10 +1709,46 @@ test('a state file that upgradeState rejects stays byte-identical through tracki
     await t.worker.emit('agent.status.changed', status('working'))
     await t.time.run()
     const answer = await ask(socket, { type: 'record', sessionId: S, args: { kind: 'question', ask: 'Saved?', options: ['Yes', 'No'] } }, 2000)
-    // The latched save rejects, and so does the save of the undo (src/turns.ts:518-519): the agent hears "may have been saved".
+    // The latched save rejects, and so does the save of the undo (src/turns.ts:520-521): the agent hears "may have been saved".
     assert.deepEqual(answer, { maybeSaved: true })
     assert.equal(readFileSync(join(dir, 'state.json'), 'utf8'), bad)
     assert.deepEqual(readdirSync(dir).filter(n => n.startsWith('state.json.tmp-')), [])
+  } finally {
+    await t.close()
+    await t.worker.deactivate()
+  }
+})
+
+test('a record or close that a replaced worker cannot save gets an error, and leaves no trace', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oai-'))
+  const ledger = openLedger()
+  const id = ledger.items[0].id
+  const state: State = { version: 3, terminals: { 'term-1': { sessionId: S } }, panes: {}, paneLaunches: {}, sessions: { [S]: { ...emptySession(100 * DAY), ledger } } }
+  writeFileSync(join(dir, 'state.json'), JSON.stringify(state))
+  const socket = join(mkdtempSync(join(tmpdir(), 'oai-')), 'w.sock')
+  const agents = [{ terminalId: 'term-1', title: 'Agent', agent: 'claude', state: 'done', stateStartedAt: 1 }]
+  const store: WorkerDeps['store'] = (backup, log) => fileStore({ dir, backup, log })
+  const t = await setup({ socket, store, agents })
+  const record = (text: string) => ask(socket, { type: 'record', sessionId: S, args: { kind: 'question', ask: text, options: ['Yes', 'No'] } }, 2000)
+  const rows = async () => (await t.worker.request('inbox.view', undefined)).sections[0]
+  try {
+    assert.match(JSON.stringify(await record('Before?')), /Recorded/)
+    const before = await rows()
+    // The next worker starts on the same folder and takes ownership.
+    const next = fileStore({ dir, backup: { get: async () => null, set: async () => undefined }, log: () => undefined })
+    await next.get('state')
+    const saved = readFileSync(join(dir, 'state.json'), 'utf8')
+    // The undo's save rejects too, so the client reads "may have been saved, call again": an MCP error, never "Recorded".
+    assert.deepEqual(await record('After?'), { maybeSaved: true })
+    assert.deepEqual(await ask(socket, { type: 'close', sessionId: S, args: { id, answer: 'Yes' } }, 2000), { maybeSaved: true })
+    assert.deepEqual(await rows(), before, 'both changes are undone in memory')
+    // Background writes: a launch still runs, and a status and the shutdown do not throw.
+    const fired = await t.worker.hooks.fire('agent.launch.before', launch('claude'))
+    assert.equal(fired.kind, 'continue')
+    await t.worker.emit('agent.status.changed', status('done'))
+    await t.time.run()
+    assert.equal(readFileSync(join(dir, 'state.json'), 'utf8'), saved)
+    assert.equal(t.worker.logs.filter(l => l === 'turns: another worker owns the state').length, 1)
   } finally {
     await t.close()
     await t.worker.deactivate()

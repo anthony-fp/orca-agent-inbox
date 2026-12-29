@@ -2,6 +2,7 @@
 import { choices, fixLabel, FINDING_GROUPS, stepsOf, type ClosedGroup } from './core/now'
 import { parsePlan } from './core/plan'
 import type { Finding, Help } from './core/types'
+import { shownBots, type BotRow, type BotState, type BotsView } from './bots'
 import type { LabelledFinding, LabelledFindings, LabelledRow } from './presses'
 import type { InboxSection, InboxView } from './protocol'
 
@@ -10,12 +11,13 @@ const NO_FINDINGS: LabelledFindings = { issues: [], opportunities: [], closed: {
 
 export function section(
   n: number,
-  rows: Partial<Pick<InboxSection, 'questions' | 'tasks' | 'closed' | 'findings' | 'plan' | 'planError' | 'goal' | 'tools' | 'agent' | 'trustHook' | 'snoozed'>> = {},
+  rows: Partial<Pick<InboxSection, 'questions' | 'tasks' | 'closed' | 'findings' | 'plan' | 'planError' | 'goal' | 'tools' | 'agent' | 'trustHook' | 'snoozed' | 'waiting'>> = {},
 ): InboxSection {
   return {
     terminalId: `terminal-${n}`,
     sessionId: `session-${n}`,
     title: `Agent ${n}`,
+    waiting: false,
     drawn: `drawn-${n}`,
     lastActivity: 1000 - n,
     questions: [],
@@ -63,7 +65,18 @@ export function finding(
   return { id, kind, mark: FINDING_GROUPS[kind].mark, title, detail, path, fileName, age: '1h', fix: fixLabel({ kind }), label, explained, handedOff }
 }
 
-export const EMPTY_VIEW: InboxView = { sections: [], others: [], untracked: 0, unread: 0 }
+/** Every bot was read, and none has a question. */
+export const NO_BOTS: BotsView = { roster: { ok: true, at: 1 }, bots: [], missing: [] }
+
+export function botRow(key: string, title: string, asks: BotRow['asks'], over: Partial<BotRow> = {}): BotRow {
+  return { key, chatId: `chat-${key}`, title, asks, ...over }
+}
+
+export function bot(id: string, name: string, rows: BotRow[] = [], read: BotState['read'] = { ok: true, at: 1 }): BotState {
+  return { id, name, read, rows, open: rows.length }
+}
+
+export const EMPTY_VIEW: InboxView = { sections: [], others: [], untracked: 0, unread: 0, muted: false, bots: NO_BOTS }
 
 export const ONE_AGENT: InboxView = {
   sections: [
@@ -75,6 +88,8 @@ export const ONE_AGENT: InboxView = {
   others: [],
   untracked: 0,
   unread: 0,
+  muted: false,
+  bots: NO_BOTS,
 }
 
 /** One question with a recommended option and more options than the fold limit, and closed items in each group. */
@@ -104,6 +119,8 @@ export const MANY_OPTIONS: InboxView = {
   others: [],
   untracked: 0,
   unread: 0,
+  muted: false,
+  bots: NO_BOTS,
 }
 
 const RUN: Help = { kind: 'run', command: 'psql -f checks/friday.sql', name: 'Friday check query' }
@@ -121,6 +138,8 @@ export const STEPS: InboxView = {
   others: [],
   untracked: 0,
   unread: 0,
+  muted: false,
+  bots: NO_BOTS,
 }
 
 export const THREE_AGENTS: InboxView = {
@@ -158,6 +177,8 @@ export const THREE_AGENTS: InboxView = {
   others: [],
   untracked: 2,
   unread: 1,
+  muted: false,
+  bots: NO_BOTS,
 }
 
 /** A task, an issue with a file, and an opportunity; the opportunities have closed ones. */
@@ -180,6 +201,8 @@ export const FINDINGS: InboxView = {
   others: [],
   untracked: 0,
   unread: 0,
+  muted: false,
+  bots: NO_BOTS,
 }
 
 /** Only closed findings: both groups show, each with its empty line. */
@@ -196,6 +219,8 @@ export const CLOSED_FINDINGS: InboxView = {
   others: [],
   untracked: 0,
   unread: 0,
+  muted: false,
+  bots: NO_BOTS,
 }
 
 const PLAN_TEXT = [
@@ -216,18 +241,32 @@ export const PLAN: InboxView = {
   others: [],
   untracked: 0,
   unread: 0,
+  muted: false,
+  bots: NO_BOTS,
 }
 
 /** A Claude Code agent whose launch got no tools, beside an untracked Codex agent. */
 export const MIXED: InboxView = {
   sections: [section(1, { tools: false, questions: [row('q1', 'Keep the cache?', { options: ['Yes', 'No'] })] })],
-  others: [{ key: 'terminal-9', title: 'Codex', agent: 'codex' }],
+  others: [{ key: 'terminal-9', terminalId: 'terminal-9', title: 'Codex', waiting: false, agent: 'codex' }],
   untracked: 0,
   unread: 0,
+  muted: false,
+  bots: NO_BOTS,
 }
 
 /** A workspace with only a Codex agent. */
-export const CODEX_ONLY: InboxView = { sections: [], others: [{ key: 'terminal-9', title: 'Codex', agent: 'codex' }], untracked: 0, unread: 0 }
+export const CODEX_ONLY: InboxView = { sections: [], others: [{ key: 'terminal-9', terminalId: 'terminal-9', title: 'Codex', waiting: false, agent: 'codex' }], untracked: 0, unread: 0, muted: false, bots: NO_BOTS }
+
+/** Two agents that wait in the terminal, one of them older and one untracked with no terminal id, beside a quiet agent. */
+export const WAITING: InboxView = {
+  sections: [section(1), section(2, { waiting: true, questions: [row('q1', 'Keep the cache?', { options: ['Yes', 'No'] })] })],
+  others: [{ key: 'agent-2', terminalId: null, title: 'Codex', waiting: true, agent: 'codex' }],
+  untracked: 0,
+  unread: 0,
+  muted: false,
+  bots: NO_BOTS,
+}
 
 /** Every row kind with a file, under a goal line: each row has Open and Snooze, the task and the finding have Hand off. */
 export const ROW_BUTTONS: InboxView = {
@@ -245,4 +284,55 @@ export const ROW_BUTTONS: InboxView = {
   others: [],
   untracked: 0,
   unread: 0,
+  muted: false,
+  bots: NO_BOTS,
+}
+
+const MERGE = botRow('i1', 'Merge the parser fix', [
+  { question: 'Merge without the review?', options: [{ label: 'Merge now', recommended: false }, { label: 'Wait for Monday', recommended: true }] },
+])
+
+/** A bot with a question and options beside a quiet agent; one item has no question and no chat. */
+export const BOTS: InboxView = {
+  ...EMPTY_VIEW,
+  sections: [section(1)],
+  bots: { ...NO_BOTS, bots: [bot('b1', 'Ranger', [MERGE, botRow('i2', 'Check the logs', [], { chatId: null })]), bot('b2', 'Scout')] },
+}
+
+/** An old row, two bots that were never read, and a paired server. */
+export const BOTS_FAILED: InboxView = {
+  ...EMPTY_VIEW,
+  sections: [section(1)],
+  bots: {
+    roster: { ok: true, at: 1 },
+    bots: [
+      bot('b1', 'Ranger', [MERGE], { ok: false, at: new Date(2026, 0, 5, 14, 5).getTime() }),
+      bot('b2', 'Scout', [], { ok: false, at: null }),
+      bot('b3', 'Piper', [], { ok: false, at: 1 }),
+    ],
+    missing: ['Studio'],
+  },
+}
+
+/** Three bots with 120 items each, every one with the most questions and options Orca takes, and each text as long as it can be. */
+export const BOTS_FULL: InboxView = {
+  ...ONE_AGENT,
+  bots: {
+    ...NO_BOTS,
+    bots: shownBots(
+      ['b1', 'b2', 'b3'].map(id => ({
+        id,
+        name: '名'.repeat(64),
+        read: { ok: true, at: 1 },
+        rows: Array.from({ length: 120 }, (_, n) => ({
+          ...botRow(`i${n}`, '題'.repeat(200), Array.from({ length: 5 }, () => ({
+            question: '長'.repeat(8000),
+            options: Array.from({ length: 8 }, (_, k) => ({ label: '選'.repeat(150), recommended: k === 0 })),
+          }))),
+          snoozedUntil: null,
+        })),
+      })),
+      0,
+    ),
+  },
 }

@@ -3,12 +3,16 @@ import { assert, mockHost, mount, test } from 'orca/testing'
 import { mock } from 'node:test'
 import * as panel from './panel'
 import { parsePlan } from './core/plan'
-import { CLOSED_FINDINGS, CODEX_ONLY, EMPTY_VIEW, FINDINGS, MANY_OPTIONS, MIXED, ONE_AGENT, PLAN, STEPS, THREE_AGENTS, row, section } from './panel-views'
-import type { InboxView } from './protocol'
+import { BOTS, BOTS_FAILED, BOTS_FULL, CLOSED_FINDINGS, CODEX_ONLY, EMPTY_VIEW, FINDINGS, MANY_OPTIONS, MIXED, NO_BOTS, ONE_AGENT, PLAN, STEPS, THREE_AGENTS, WAITING, bot, row, section } from './panel-views'
+import type { CopyOutcome, InboxView } from './protocol'
 import type { PressInput, PressOutcome } from './presses'
 
 const texts = (view: Awaited<ReturnType<typeof mount>>, type: string) =>
   view.findAll({ type }).map(e => e.text)
+
+const MUTE = 'Mute notifications'
+/** The agents' buttons: every one but the footer's. */
+const buttons = (view: Awaited<ReturnType<typeof mount>>) => texts(view, 'Button').filter(t => t !== MUTE)
 
 async function open(view: InboxView, press?: (input: PressInput) => PressOutcome | Promise<PressOutcome>) {
   const host = mockHost({ requests: { 'inbox.view': () => view, ...(press ? { 'inbox.press': press } : {}) } })
@@ -45,7 +49,7 @@ test('zero agents: says no agents are in this workspace', async () => {
 })
 
 test('agents with nothing open: says nothing waits on you', async () => {
-  const view = await open({ sections: [section(1), section(2)], others: [], untracked: 0, unread: 0 })
+  const view = await open({ sections: [section(1), section(2)], others: [], untracked: 0, unread: 0, muted: false, bots: NO_BOTS })
   assert.ok(view.find({ type: 'EmptyState', label: 'Nothing waits on you' }))
   await clean(view)
 })
@@ -62,7 +66,7 @@ test('one agent: its title, then Questions and Tasks with their counts and butto
   assert.ok(view.find({ text: '5m' }))
   // The inbox's rowActions (hooks/view.ts), then Explain and Copy before Dismiss: question options, Reply, Explain,
   // Copy, Dismiss; task Done, Reply, Explain, Copy. No field until Reply.
-  assert.deepEqual(texts(view, 'Button'), ['Yes', 'No', 'Reply', 'Explain', 'Copy', 'Snooze', 'Dismiss', 'Done', 'Reply', 'Explain', 'Copy', 'Hand off', 'Snooze'])
+  assert.deepEqual(buttons(view), ['Yes', 'No', 'Reply', 'Explain', 'Copy', 'Snooze', 'Dismiss', 'Done', 'Reply', 'Explain', 'Copy', 'Hand off', 'Snooze'])
   assert.equal(view.find({ type: 'Input' }), null)
   await clean(view)
 })
@@ -70,17 +74,17 @@ test('one agent: its title, then Questions and Tasks with their counts and butto
 test('the recommended option comes first, marked, and options past five fold behind "All N options"', async () => {
   const view = await open(MANY_OPTIONS)
   const order = ['Bun (recommended)', 'Node 20', 'Node 22', 'Deno']
-  assert.deepEqual(texts(view, 'Button'), [...order, 'All 6 options', 'Reply', 'Explain', 'Copy', 'Snooze', 'Dismiss'])
+  assert.deepEqual(buttons(view), [...order, 'All 6 options', 'Reply', 'Explain', 'Copy', 'Snooze', 'Dismiss'])
   assert.equal(view.find({ type: 'Button', text: 'Bun (recommended)' })?.props.variant, 'solid')
   assert.equal(view.find({ type: 'Button', text: 'Node 20' })?.props.variant, 'outline')
   await view.press({ type: 'Button', text: 'All 6 options' })
-  assert.deepEqual(texts(view, 'Button'), [...order, 'Workers', 'Lambda', 'Reply', 'Explain', 'Copy', 'Snooze', 'Dismiss'])
+  assert.deepEqual(buttons(view), [...order, 'Workers', 'Lambda', 'Reply', 'Explain', 'Copy', 'Snooze', 'Dismiss'])
   await clean(view)
 })
 
 test("steps come after a question's options and before a task's Done, as the inbox's rowActions orders them", async () => {
   const view = await open(STEPS)
-  assert.deepEqual(texts(view, 'Button'), [
+  assert.deepEqual(buttons(view), [
     '4000',
     '8080',
     'Copy env line',
@@ -168,7 +172,7 @@ test('three agents: one section each, newest first, with the labels the worker g
   assert.ok(view.find({ text: 'Waits for the agent' }))
   assert.ok(view.find({ text: 'Not delivered' }))
   assert.ok(view.find({ text: '✓ Answered' }))
-  assert.deepEqual(texts(view, 'Button').slice(0, 2), ['Drop it (recommended)', 'Keep it'])
+  assert.deepEqual(buttons(view).slice(0, 2), ['Drop it (recommended)', 'Keep it'])
   // Copy shows only on the labels that carry text to copy.
   assert.equal(labelCopies(view).length, 2)
   await clean(view)
@@ -258,7 +262,7 @@ test('Open shows only on rows with a path, after Explain and before Copy, and as
     },
   })
   const view = await mount(panel, { host })
-  assert.deepEqual(texts(view, 'Button'), ['Reply', 'Explain', 'Open', 'Copy', 'Snooze', 'Dismiss', 'Done', 'Reply', 'Explain', 'Copy', 'Hand off', 'Snooze'])
+  assert.deepEqual(buttons(view), ['Reply', 'Explain', 'Open', 'Copy', 'Snooze', 'Dismiss', 'Done', 'Reply', 'Explain', 'Copy', 'Hand off', 'Snooze'])
   const pressing = view.press({ type: 'Button', text: 'Open' })
   assert.ok(await drawn(view, { text: 'Opening parse.ts…' }))
   finish({ ok: true })
@@ -438,12 +442,13 @@ test('Snooze opens "1 hour" and "Tomorrow 9am"; 1 hour hides the row, and the ro
   try {
     const { view, snoozes } = await snoozable(new Date(2026, 10, 9, 14, 0))
     await view.press({ type: 'Button', text: 'Snooze' })
-    assert.deepEqual(texts(view, 'Button').slice(0, 8), ['Yes', 'No', 'Reply', 'Explain', 'Copy', 'Snooze', 'Dismiss', '1 hour'])
+    assert.deepEqual(buttons(view).slice(0, 8), ['Yes', 'No', 'Reply', 'Explain', 'Copy', 'Snooze', 'Dismiss', '1 hour'])
     assert.ok(view.find({ type: 'Button', text: 'Tomorrow 9am' }))
     await view.press({ type: 'Button', text: '1 hour' })
     assert.deepEqual(snoozes, [{ sessionId: 'session-1', id: 'q1', until: new Date(2026, 10, 9, 15, 0).getTime() }])
     assert.equal(view.find({ text: '1) Rename the folder to tools?' }), null, 'the snoozed row hides')
     assert.ok(view.find({ text: 'Run the migration on staging' }), 'the other row stays')
+    assert.equal(texts(view, 'Text')[0], '1 task', 'the headline drops the snoozed question')
     mock.timers.tick(60 * 60 * 1000 - 1)
     await view.settled()
     assert.equal(view.find({ text: '1) Rename the folder to tools?' }), null, 'still hidden a moment before the end')
@@ -486,7 +491,7 @@ test('Hand off shows on findings and tasks, not on questions; it reads "Handing 
   const view = await mount(panel, { host })
   // The question, the task, the issue and the opportunity: Hand off after Copy and before Snooze, never on the question.
   assert.equal(view.findAll({ type: 'Button', text: 'Hand off' }).length, 3)
-  assert.deepEqual(texts(view, 'Button').slice(0, 7), ['Yes', 'No', 'Reply', 'Explain', 'Copy', 'Snooze', 'Dismiss'])
+  assert.deepEqual(buttons(view).slice(0, 7), ['Yes', 'No', 'Reply', 'Explain', 'Copy', 'Snooze', 'Dismiss'])
   const pressing = view.press({ type: 'Button', text: 'Hand off' })
   assert.ok(await drawn(view, { text: 'Handing off…' }))
   assert.deepEqual(handed, [{ sessionId: 'session-1', id: 't1' }])
@@ -570,7 +575,7 @@ test('findings: Issues and Opportunities after Tasks, each row with its mark, de
   assert.ok(view.find({ text: 'Relevant file: fetch.ts' }))
   assert.ok(view.find({ text: '✦' }))
   // The inbox's actionsOf (hooks/view.ts) less Discuss: Fix or Do it, File issue, Reply, Explain, Dismiss. Open only on the row with a path.
-  assert.deepEqual(texts(view, 'Button'), [
+  assert.deepEqual(buttons(view), [
     'Done', 'Reply', 'Explain', 'Copy', 'Hand off', 'Snooze',
     'Fix', 'File issue', 'Reply', 'Explain', 'Open', 'Copy', 'Hand off', 'Snooze', 'Dismiss',
     'Do it', 'File issue', 'Reply', 'Explain', 'Copy', 'Hand off', 'Snooze', 'Dismiss',
@@ -608,7 +613,7 @@ test('findings with only closed ones: both groups show their empty lines and "N 
   assert.ok(view.find({ text: 'Opportunities · 0' }))
   assert.ok(view.find({ text: 'No open opportunities' }))
   assert.deepEqual(view.findAll({ type: 'Collapsible' }).map(c => c.props.title), ['1 closed'])
-  assert.equal(view.find({ text: 'Nothing waits on you.' }), null)
+  assert.equal(view.find({ text: 'No open questions or tasks.' }), null)
   await clean(view)
 })
 
@@ -662,13 +667,13 @@ test('plan: "PLAN N of M steps", a progress bar, and one fold per task; a task w
   assert.equal(view.find({ text: '✓ Add a failing test' })?.props.tone, 'success')
   assert.ok(view.find({ text: '○ Run the suite' }))
   assert.equal(view.find({ text: '○ Open the PR' }), null, 'a closed task lists no steps')
-  assert.equal(view.find({ text: 'Nothing waits on you.' }), null)
+  assert.equal(view.find({ text: 'No open questions or tasks.' }), null)
   await clean(view)
 })
 
 test('plan: groups keep source order across completion and reopening, with Completed collapsed per session', async () => {
   const source = '## A\n- [x] a\n## B\n- [ ] b\n## C\n- [x] c\n## D\n- [~] d\n- [ ] e'
-  let current: InboxView = { sections: [section(1, { plan: parsePlan(source) })], others: [], untracked: 0, unread: 0 }
+  let current: InboxView = { sections: [section(1, { plan: parsePlan(source) })], others: [], untracked: 0, unread: 0, muted: false, bots: NO_BOTS }
   const host = mockHost({ requests: { 'inbox.view': () => current } })
   const view = await mount(panel, { host })
   const folds = () => view.findAll({ type: 'Collapsible' })
@@ -693,7 +698,7 @@ test('plan: groups keep source order across completion and reopening, with Compl
   assert.equal(fold('B  0/1').props.open, true)
   await view.toggle(fold('Completed (2)'))
   assert.deepEqual(titles(), ['B  0/1', 'D  0/2', 'Completed (2)'])
-  current = { sections: [section(2, { plan: parsePlan('## A\n- [x] a') })], others: [], untracked: 0, unread: 0 }
+  current = { sections: [section(2, { plan: parsePlan('## A\n- [x] a') })], others: [], untracked: 0, unread: 0, muted: false, bots: NO_BOTS }
   await view.post('inbox.changed', {})
   assert.deepEqual(titles(), ['Completed (1)'])
   assert.equal(fold('Completed (1)').props.open, false)
@@ -704,7 +709,7 @@ test('plan: groups keep source order across completion and reopening, with Compl
 })
 
 test('goal line: one muted line that wraps, right under the title; none when the plan has no goal', async () => {
-  const view = await open({ sections: [section(1, { goal: 'Fix the parser', plan: parsePlan('## Fix the parser\n- [~] a') }), section(2)], others: [], untracked: 0, unread: 0 })
+  const view = await open({ sections: [section(1, { goal: 'Fix the parser', plan: parsePlan('## Fix the parser\n- [~] a') }), section(2)], others: [], untracked: 0, unread: 0, muted: false, bots: NO_BOTS })
   const goal = view.find({ text: 'Fix the parser', type: 'Text' })
   assert.equal(goal?.props.muted, true)
   assert.equal(goal?.props.truncate, undefined, 'the goal wraps; no text is cut off')
@@ -712,13 +717,13 @@ test('goal line: one muted line that wraps, right under the title; none when the
   assert.ok(tree.includes('"children":["Agent 1"]},{"type":"Text"'), 'the goal is the next element after the title')
   assert.ok(tree.indexOf('Fix the parser') < tree.indexOf('PLAN'), 'the goal is above the plan')
   assert.equal(view.findAll({ text: 'Fix the parser', type: 'Text' }).length, 1, 'only the section with a goal draws one')
-  assert.ok(tree.includes('"children":["Agent 2"]},{"type":"Text","props":{"muted":true,"size":"sm"},"children":["Nothing waits on you."]'), 'no goal line and no gap under a title without one')
+  assert.ok(tree.includes('"children":["Agent 2"]},{"type":"Text","props":{"muted":true,"size":"sm"},"children":["No open questions or tasks."]'), 'no goal line and no gap under a title without one')
   assert.deepEqual(view.warnings, [])
   await clean(view)
 })
 
 test("plan: a plan file that cannot be read shows the skill's one error line, in the danger tone", async () => {
-  const view = await open({ sections: [section(1, { planError: '/work/.claude/plans/s.md' })], others: [], untracked: 0, unread: 0 })
+  const view = await open({ sections: [section(1, { planError: '/work/.claude/plans/s.md' })], others: [], untracked: 0, unread: 0, muted: false, bots: NO_BOTS })
   assert.equal(view.find({ text: 'Could not read the plan: /work/.claude/plans/s.md' })?.props.tone, 'danger')
   assert.equal(view.find({ type: 'Progress' }), null)
   assert.equal(view.find({ type: 'EmptyState', label: 'Nothing waits on you' }), null)
@@ -761,7 +766,7 @@ test('an untracked Codex agent has its title and the untracked note', async () =
 })
 
 test('a Codex pane awaiting its first prompt explains how to start tracking', async () => {
-  const view = await open({ ...CODEX_ONLY, others: [{ key: 'codex-pane', title: 'Codex', agent: 'codex', reason: 'launch-unmatched' }] })
+  const view = await open({ ...CODEX_ONLY, others: [{ key: 'codex-pane', terminalId: 'codex-pane', title: 'Codex', waiting: false, agent: 'codex', reason: 'launch-unmatched' }] })
   assert.ok(view.find({ text: 'Send a prompt in this Codex pane to start tracking it.' }))
   await clean(view)
 })
@@ -772,14 +777,14 @@ test('a tracked Codex agent uses the same rows and buttons as Claude', async () 
   assert.deepEqual(texts(view, 'Heading'), ['Codex'])
   assert.ok(view.find({ text: '1) Rename the folder to tools?' }))
   assert.ok(view.find({ text: 'Run the migration on staging' }))
-  assert.deepEqual(texts(view, 'Button'), ['Yes', 'No', 'Reply', 'Explain', 'Copy', 'Snooze', 'Dismiss', 'Done', 'Reply', 'Explain', 'Copy', 'Hand off', 'Snooze'])
+  assert.deepEqual(buttons(view), ['Yes', 'No', 'Reply', 'Explain', 'Copy', 'Snooze', 'Dismiss', 'Done', 'Reply', 'Explain', 'Copy', 'Hand off', 'Snooze'])
   assert.equal(view.find({ text: UNTRACKED_CODEX }), null)
   await clean(view)
 })
 
 test('an untrusted tracked Codex launch shows the hook instruction in its section', async () => {
   const section = { ...ONE_AGENT.sections[0], title: 'Codex', agent: 'codex' as const, trustHook: true }
-  const view = await open({ sections: [section], others: [], untracked: 0, unread: 0 })
+  const view = await open({ sections: [section], others: [], untracked: 0, unread: 0, muted: false, bots: NO_BOTS })
   assert.ok(view.find({ text: 'Trust the Agent Inbox hook in Codex to send answers' }))
   assert.deepEqual(texts(view, 'Heading'), ['Codex'])
   assert.ok(view.find({ type: 'Button', text: 'Copy Yes' }))
@@ -790,5 +795,176 @@ test('an untrusted tracked Codex launch shows the hook instruction in its sectio
 test('a section whose launch got tools has no "No tools" line', async () => {
   const view = await open(ONE_AGENT)
   assert.equal(view.find({ text: NO_TOOLS }), null)
+  await clean(view)
+})
+
+const WAITS = 'Waiting for you in the terminal'
+
+test('waiting agents: the headline is first, each shows the amber line, and only one with a terminal id has the button', async () => {
+  const view = await open(WAITING)
+  assert.equal(texts(view, 'Text')[0], '2 agents need you · 1 question')
+  assert.deepEqual(view.findAll({ type: 'Text', text: /^Waiting for you/ }).map(l => [l.text, l.props.tone]), [
+    [WAITS, 'warning'],
+    ['Waiting for you in its chat', 'warning'], // no terminal id: the agent is a chat
+  ])
+  assert.equal(view.findAll({ type: 'Button', text: 'Go to terminal' }).length, 1)
+  await clean(view)
+})
+
+test('agents that need the user come first, tracked or not; a quiet agent comes after, however new', async () => {
+  const view = await open({ ...WAITING, others: [{ key: 'agent-3', terminalId: null, title: 'Gemini', waiting: false, agent: 'gemini' }, ...WAITING.others] })
+  assert.deepEqual(texts(view, 'Heading'), ['Agent 2', 'Codex', 'Agent 1', 'Gemini'])
+  await clean(view)
+})
+
+test('no headline when nothing waits', async () => {
+  const view = await open({ ...EMPTY_VIEW, sections: [section(1, { goal: 'Fix the parser' })] })
+  assert.deepEqual(texts(view, 'Text'), [])
+  await clean(view)
+})
+
+test('"Nothing waits on you" never shows above a waiting agent', async () => {
+  const waiting = await open({ ...EMPTY_VIEW, sections: [section(1, { waiting: true })] })
+  assert.deepEqual(texts(waiting, 'Text'), ['1 agent needs you', WAITS])
+  await clean(waiting)
+  const other = await open({ ...EMPTY_VIEW, sections: [section(1)], others: WAITING.others })
+  assert.equal(other.find({ type: 'EmptyState' }), null)
+  assert.deepEqual(texts(other, 'Text').slice(0, 2), ['1 agent needs you', 'Waiting for you in its chat'])
+  await clean(other)
+})
+
+test('Go to terminal sends the terminal id; an error shows under it, and goes when the next press works', async () => {
+  const asked: string[] = []
+  const outcomes: CopyOutcome[] = [{ ok: false, error: 'Orca did not move to the terminal' }, { ok: true }]
+  const host = mockHost({
+    requests: {
+      'inbox.view': () => ({ ...EMPTY_VIEW, others: [{ key: 'terminal-9', terminalId: 'terminal-9', title: 'Codex', waiting: true, agent: 'codex' }] }),
+      'inbox.focusTerminal': (input: { terminalId: string }) => (asked.push(input.terminalId), outcomes.shift()!),
+    },
+  })
+  const view = await mount(panel, { host })
+  await view.press({ type: 'Button', text: 'Go to terminal' })
+  assert.equal(view.find({ text: 'Orca did not move to the terminal' })?.props.tone, 'danger')
+  await view.press({ type: 'Button', text: 'Go to terminal' })
+  assert.equal(view.find({ text: 'Orca did not move to the terminal' }), null)
+  assert.deepEqual(asked, ['terminal-9', 'terminal-9'])
+  await clean(view)
+})
+
+test('the footer always has the mute button: it asks the worker, and its text follows the view', async () => {
+  let muted = false
+  const host = mockHost({
+    requests: {
+      'inbox.view': () => ({ ...EMPTY_VIEW, muted }),
+      'inbox.mute': (input: { muted: boolean }) => ((muted = input.muted), { ok: true as const }),
+    },
+  })
+  const view = await mount(panel, { host })
+  assert.deepEqual(texts(view, 'Button'), [MUTE])
+  await view.press({ type: 'Button', text: MUTE })
+  assert.equal(muted, true)
+  assert.deepEqual(texts(view, 'Button'), ['Turn on notifications'])
+  await view.press({ type: 'Button', text: 'Turn on notifications' })
+  assert.equal(muted, false)
+  assert.deepEqual(texts(view, 'Button'), [MUTE])
+  await clean(view)
+})
+
+test('a mute the worker cannot save shows why, and the button stays', async () => {
+  const host = mockHost({ requests: { 'inbox.view': () => EMPTY_VIEW, 'inbox.mute': () => ({ ok: false as const, error: 'disk full' }) } })
+  const view = await mount(panel, { host })
+  await view.press({ type: 'Button', text: MUTE })
+  assert.equal(view.find({ text: 'Not saved: disk full' })?.props.tone, 'danger')
+  assert.deepEqual(texts(view, 'Button'), [MUTE])
+  await clean(view)
+})
+
+const NOTHING = { type: 'EmptyState', label: 'Nothing waits on you' }
+
+test('bots: one group after the agents, with each question, its options as text, and one "Open chat" per chat', async () => {
+  const view = await open(BOTS)
+  assert.deepEqual(texts(view, 'Heading'), ['Bots · 2'])
+  for (const text of ['No open questions or tasks from 1 agent', 'Ranger', 'Merge the parser fix', 'Merge without the review?', '• Merge now', '• Wait for Monday (recommended)', 'Check the logs'])
+    assert.ok(view.find({ text }), text)
+  assert.equal(view.find({ text: 'Scout' }), null, 'a bot with nothing open is not named')
+  assert.deepEqual(buttons(view), ['Open chat'], 'options are not buttons, and a gone chat has none')
+  assert.equal(view.find(NOTHING), null)
+  assert.equal(view.find({ text: /need you|1 question/ }), null, 'not in the headline')
+  await clean(view)
+})
+
+test('bots: the group follows the agent sections, and shows with no agents', async () => {
+  const both = await open({ ...BOTS, sections: ONE_AGENT.sections })
+  assert.deepEqual(texts(both, 'Heading'), ['Agent 1', 'Bots · 2'])
+  assert.ok(both.find({ text: '1 question · 1 task' }), 'the headline counts the agent only')
+  await clean(both)
+  const alone = await open({ ...BOTS, sections: [] })
+  assert.ok(alone.find({ type: 'EmptyState', label: 'No agents in this workspace' }))
+  assert.ok(alone.find({ text: 'Merge without the review?' }))
+  await clean(alone)
+})
+
+test('bots: old rows, bots not read and servers not read are each said, beside the agents', async () => {
+  const view = await open({ ...BOTS_FAILED, sections: ONE_AGENT.sections })
+  assert.deepEqual(texts(view, 'Heading'), ['Agent 1', 'Bots · 1'])
+  for (const text of ['Not updated since 14:05', 'Could not read: Scout, Piper', 'Not read: Studio', 'Merge without the review?']) assert.ok(view.find({ text }), text)
+  await clean(view)
+})
+
+test('bots: "Nothing waits on you" needs a full good read, and each other state says why', async () => {
+  const cases: [string, InboxView['bots'], string][] = [
+    ['before the first read', null, 'Reading bot items…'],
+    ['the list failed', { roster: { ok: false, at: null }, bots: [], missing: [] }, 'Bot items not available'],
+    ['the list failed after a good read', { roster: { ok: false, at: 1 }, bots: [bot('b1', 'Ranger', [], { ok: false, at: 1 })], missing: [] }, 'Could not read: Ranger'],
+    ['one bot failed', { ...NO_BOTS, bots: [bot('b1', 'Ranger'), bot('b2', 'Scout', [], { ok: false, at: 1 })] }, 'Could not read: Scout'],
+  ]
+  for (const [what, bots, line] of cases) {
+    const view = await open({ ...EMPTY_VIEW, sections: [section(1), section(2), section(3)], bots })
+    assert.equal(view.find(NOTHING), null, what)
+    assert.ok(view.find({ text: 'No open questions or tasks from 3 agents' }), what)
+    assert.ok(view.find({ text: line }), what)
+    assert.deepEqual(texts(view, 'Heading'), ['Bots'], what)
+    await clean(view)
+  }
+})
+
+test('bots: after a full good read the empty state shows; an unread server keeps its line beside it', async () => {
+  const quiet = { ...EMPTY_VIEW, sections: [section(1)] }
+  const all = await open({ ...quiet, bots: { ...NO_BOTS, bots: [bot('b1', 'Ranger')] } })
+  assert.ok(all.find(NOTHING))
+  assert.deepEqual(texts(all, 'Heading'), [], 'no group')
+  await clean(all)
+  const missing = await open({ ...quiet, bots: { ...NO_BOTS, missing: ['Studio', 'Laptop'] } })
+  assert.ok(missing.find(NOTHING))
+  assert.ok(missing.find({ text: 'Not read: Studio, Laptop' }))
+  await clean(missing)
+})
+
+test('bots: a full view stays within what Orca draws, beside the agents, and says how many more Orca has', async () => {
+  const view = await open(BOTS_FULL)
+  assert.deepEqual(view.refusals, [])
+  assert.deepEqual(texts(view, 'Heading'), ['Agent 1', 'Bots · 360'])
+  assert.equal(view.findAll({ text: '115 more in Orca' }).length, 3)
+  await clean(view)
+})
+
+test('bots: a bot with open rows but none in the view keeps its count, and "Nothing waits on you" away', async () => {
+  const view = await open({ ...EMPTY_VIEW, sections: [section(1)], bots: { ...NO_BOTS, bots: [{ ...bot('b1', 'Ranger'), open: 7 }] } })
+  assert.deepEqual(texts(view, 'Heading'), ['Bots · 7'])
+  for (const text of ['Ranger', '7 more in Orca']) assert.ok(view.find({ text }), text)
+  assert.equal(view.find(NOTHING), null)
+  await clean(view)
+})
+
+test('Open chat sends the bot and the chat; a failed open shows its reason, which goes when the next press works', async () => {
+  const asked: unknown[] = []
+  const outcomes: CopyOutcome[] = [{ ok: false, error: 'Ranger has no chat' }, { ok: true }]
+  const host = mockHost({ requests: { 'inbox.view': () => BOTS, 'inbox.openBotChat': (input: unknown) => (asked.push(input), outcomes.shift()!) } })
+  const view = await mount(panel, { host })
+  await view.press({ type: 'Button', text: 'Open chat' })
+  assert.equal(view.find({ text: 'Not opened: Ranger has no chat' })?.props.tone, 'danger')
+  await view.press({ type: 'Button', text: 'Open chat' })
+  assert.equal(view.find({ text: /^Not opened/ }), null)
+  assert.deepEqual(asked, Array(2).fill({ botId: 'b1', chatId: 'chat-i1' }))
   await clean(view)
 })

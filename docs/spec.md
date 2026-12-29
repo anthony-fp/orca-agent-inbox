@@ -103,12 +103,12 @@ Codex risks, each probed first in the build plan:
 
 ## State
 
-- The plugin keeps one ledger per agent session in Orca's plugin storage (`storage:own`), keyed by the session file's id.
+- The plugin keeps one ledger per agent session in `~/.orca-agent-inbox/state.json`, keyed by the session file's id (`docs/file-store-spec.md`). Snoozes and the notification mute stay in Orca's plugin storage (`storage:own`).
 - Saved state outlives the code: the state has a `version` field and an upgrade function from day one.
 
 ## Access the plugin asks for
 
-`agent:read`, `terminal:send`, `storage:own`, `workspace:read`, `workspace:write`, and the `agent.launch.before` hook. Its README says that the hook adds a session id to each new `claude` session and changes nothing else. It also says what each is for, that the plugin runs `claude -p` on your account after each agent turn, and that Hand off runs the `orca` CLI. For Codex, it says that the hook adds `-c` flags for `notify`, the `orca-inbox` tools and the guidance, and that the plugin runs `codex exec` on that Codex account after each turn.
+`agent:read`, `terminal:send`, `storage:own`, `workspace:read`, `workspace:write`, `notifications:show`, and the `agent.launch.before` hook. Its README says that the hook adds a session id to each new `claude` session and changes nothing else. It also says what each is for, that the plugin runs `claude -p` on your account after each agent turn, and that Hand off runs the `orca` CLI. For Codex, it says that the hook adds `-c` flags for `notify`, the `orca-inbox` tools and the guidance, and that the plugin runs `codex exec` on that Codex account after each turn.
 
 ## Out of scope for version 1
 

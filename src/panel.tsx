@@ -1,6 +1,7 @@
-// The inbox panel (spec steps 5 and 6, plans T6 and T12): one section per tracked agent in the focused workspace,
-// newest activity first, each with its questions, tasks, findings and plan as in the inbox's Now tab, then a short
-// section for each agent that is not Claude Code.
+// The inbox panel (spec steps 5 and 6, plans T6 and T12): one line that counts what needs the user, then one section per
+// tracked agent in the focused workspace, newest activity first, each with its questions, tasks, findings and plan as in
+// the inbox's Now tab, then a short section for each agent that is not tracked. Agents that need the user come first.
+// The bots' questions are one group at the end.
 // No build step: Orca strips the types and compiles the JSX when the panel loads.
 import {
   atom,
@@ -23,9 +24,11 @@ import {
   Text,
   update,
 } from 'orca'
+import { allRead, type BotRow, type BotState, type BotsView } from './bots'
 import { rowCopyText, type ClosedGroup, type CopySource, type Step } from './core/now'
 import { planLines, type PlanLine } from './core/plan'
-import type { CopyOutcome, HandoffOutcome, InboxSection, InboxView, OpenOutcome, OtherAgent, SnoozeOutcome } from './protocol'
+import { headline, isAwake, needsOf, total } from './needs'
+import type { CopyOutcome, FocusOutcome, HandoffOutcome, InboxSection, InboxView, MuteOutcome, OpenBotChatOutcome, OpenOutcome, OtherAgent, SnoozeOutcome } from './protocol'
 import type { LabelledFinding, LabelledRow, PressInput, RowLabel } from './presses'
 
 type Loaded = { is: 'loading' } | { is: 'error'; message: string } | { is: 'ready'; view: InboxView }
@@ -49,6 +52,12 @@ const allShown = atom<Record<string, boolean>>({})
 const stepResults = atom<Record<string, RowLabel>>({})
 /** What a label's Copy press did, by label: under way, done, or failed, so the label shows its text to select. */
 const copies = atom<Record<string, 'copying' | 'copied' | 'failed'>>({})
+/** Why the last Go to terminal failed, by terminal id. */
+const focusErrors = atom<Record<string, string | null>>({})
+/** Why the last Open chat failed, by bot and item. */
+const chatErrors = atom<Record<string, string | null>>({})
+/** Why the last mute press failed. */
+const muteError = atom<string | null>(null)
 /** Plan tasks the person opened or closed, by `planKey`. Kept while the panel runs; a task not here takes its default. */
 const planOpen = atom<Record<string, boolean>>({})
 /** Whether each session's completed plan tasks are visible. */
@@ -86,7 +95,7 @@ function hideSnoozed(view: InboxView): InboxView {
   clearTimeout(wake)
   wake = ends.length > 0 ? setTimeout(() => void load(), Math.min(...ends) - now) : undefined
   const sections = view.sections.map(s => {
-    const awake = <R extends { id: string }>(rows: R[]) => rows.filter(r => !((s.snoozed[r.id] ?? 0) > now))
+    const awake = <R extends { id: string }>(rows: R[]) => rows.filter(r => isAwake(s, r.id, now))
     const f = s.findings
     return { ...s, questions: awake(s.questions), tasks: awake(s.tasks), findings: { ...f, issues: awake(f.issues), opportunities: awake(f.opportunities) } }
   })
@@ -771,10 +780,49 @@ function Plan({ section }: { section: InboxSection }) {
 const hasFindings = ({ findings: f }: InboxSection) =>
   f.issues.length + f.opportunities.length + f.closed.issues.total + f.closed.opportunities.total > 0
 
+/** Asks the worker to show the agent's terminal. Where Orca does not, the reason shows under the button. */
+async function goToTerminal(terminalId: string): Promise<void> {
+  update(focusErrors, m => ({ ...m, [terminalId]: null }))
+  let out: FocusOutcome
+  try {
+    out = await plugin.request('inbox.focusTerminal', { terminalId })
+  } catch (e) {
+    out = { ok: false, error: message(e) }
+  }
+  const error = out.ok ? null : out.error
+  update(focusErrors, m => ({ ...m, [terminalId]: error }))
+}
+
+/** Under the title of an agent that waits for the user. An agent with no terminal id is a chat: it has no button. */
+function Waiting({ agent }: { agent: InboxSection | OtherAgent }) {
+  const { terminalId } = agent
+  const error = read(focusErrors)[terminalId ?? '']
+  if (!agent.waiting) return null
+  return (
+    <Stack gap="xs">
+      <Text size="sm" tone="warning">
+        {terminalId === null ? 'Waiting for you in its chat' : 'Waiting for you in the terminal'}
+      </Text>
+      {terminalId !== null && (
+        <Row>
+          <Button size="sm" variant="outline" onPress={() => goToTerminal(terminalId)}>
+            Go to terminal
+          </Button>
+        </Row>
+      )}
+      {error && (
+        <Text size="sm" tone="danger">
+          {error}
+        </Text>
+      )}
+    </Stack>
+  )
+}
+
 /** True when the section has nothing to draw beyond its title. */
 function isEmpty(s: InboxSection): boolean {
   const { questions, tasks, closed } = s
-  return questions.length + tasks.length + closed.questions.total + closed.tasks.total === 0 && !hasFindings(s) && s.plan === null && s.planError === null && s.tools && !s.trustHook
+  return !s.waiting && questions.length + tasks.length + closed.questions.total + closed.tasks.total === 0 && !hasFindings(s) && s.plan === null && s.planError === null && s.tools && !s.trustHook
 }
 
 function Section({ section }: { section: InboxSection }) {
@@ -782,6 +830,7 @@ function Section({ section }: { section: InboxSection }) {
   return (
     <Stack gap="sm">
       <Heading level={3}>{section.title}</Heading>
+      <Waiting agent={section} />
       {section.goal !== null && <Text muted size="sm">{section.goal}</Text>}
       {section.trustHook && <Text muted size="sm">Trust the Agent Inbox hook in Codex to send answers</Text>}
       {!section.tools && (
@@ -792,7 +841,7 @@ function Section({ section }: { section: InboxSection }) {
       )}
       {isEmpty({ ...section, tools: true }) && (
         <Text muted size="sm">
-          Nothing waits on you.
+          No open questions or tasks.
         </Text>
       )}
       <Group
@@ -837,13 +886,108 @@ function Other({ agent }: { agent: OtherAgent }) {
   return (
     <Stack gap="sm">
       <Heading level={3}>{agent.title}</Heading>
+      <Waiting agent={agent} />
       <Text muted size="sm">{otherNote(agent)}</Text>
     </Stack>
   )
 }
 
+async function openBotChat(key: string, botId: string, chatId: string): Promise<void> {
+  update(chatErrors, m => ({ ...m, [key]: null }))
+  let out: OpenBotChatOutcome
+  try {
+    out = await plugin.request('inbox.openBotChat', { botId, chatId })
+  } catch (e) {
+    out = { ok: false, error: message(e) }
+  }
+  const error = out.ok ? null : `Not opened: ${out.error}`
+  update(chatErrors, m => ({ ...m, [key]: error }))
+}
+
+/** One item of a bot. Its options are text: Orca takes an answer only in the bot's chat. */
+function BotItem({ bot, row }: { bot: BotState; row: BotRow }) {
+  const { chatId } = row
+  const key = `${bot.id}:${row.key}`
+  const error = read(chatErrors)[key]
+  return (
+    <Stack gap="xs">
+      <Text size="sm" muted>{row.title}</Text>
+      {row.asks.map((ask, n) => (
+        <Stack key={`ask-${n}`} gap="none">
+          <Text>{ask.question}</Text>
+          {ask.options.map((o, k) => (
+            <Text key={`option-${k}`} size="sm">{`• ${o.label}${o.recommended ? ' (recommended)' : ''}`}</Text>
+          ))}
+        </Stack>
+      ))}
+      {chatId !== null && (
+        <Row>
+          <Button size="sm" variant="outline" onPress={() => openBotChat(key, bot.id, chatId)}>
+            Open chat
+          </Button>
+        </Row>
+      )}
+      {error && (
+        <Text size="sm" tone="danger">
+          {error}
+        </Text>
+      )}
+    </Stack>
+  )
+}
+
+const clock = (ms: number) => new Date(ms).toTimeString().slice(0, 5)
+
+/** What the panel could not read of the bots, one line each. A bot with old rows says so at its rows instead. */
+function botNotes(bots: BotsView | null): string[] {
+  if (!bots) return ['Reading bot items…']
+  const unread = bots.bots.filter(b => !b.read.ok && b.open === 0).map(b => b.name)
+  return [
+    ...(!bots.roster.ok && bots.bots.length === 0 ? ['Bot items not available'] : []),
+    ...(unread.length > 0 ? [`Could not read: ${unread.join(', ')}`] : []),
+    ...(bots.missing.length > 0 ? [`Not read: ${bots.missing.join(', ')}`] : []),
+  ]
+}
+
+/** The bots' open questions, for every workspace. No group when all was read and nothing is open. */
+function Bots({ bots }: { bots: BotsView | null }) {
+  const open = bots?.bots.filter(b => b.open > 0) ?? []
+  const notes = botNotes(bots)
+  if (open.length + notes.length === 0) return null
+  const rows = open.reduce((n, b) => n + b.open, 0)
+  return (
+    <>
+      <Separator />
+      <Stack gap="md">
+        <Heading level={3}>{rows > 0 ? `Bots · ${rows}` : 'Bots'}</Heading>
+        {open.map(b => (
+          <Stack key={b.id} gap="sm">
+            <Text weight="semibold">{b.name}</Text>
+            {!b.read.ok && b.read.at !== null && <Text muted size="sm">{`Not updated since ${clock(b.read.at)}`}</Text>}
+            {b.rows.map(row => <BotItem key={row.key} bot={b} row={row} />)}
+            {b.open > b.rows.length && <Text muted size="sm">{`${b.open - b.rows.length} more in Orca`}</Text>}
+          </Stack>
+        ))}
+        {notes.map(note => <Text key={note} muted size="sm">{note}</Text>)}
+      </Stack>
+    </>
+  )
+}
+
+async function mute(muted: boolean): Promise<void> {
+  let out: MuteOutcome
+  try {
+    out = await plugin.request('inbox.mute', { muted })
+  } catch (e) {
+    out = { ok: false, error: message(e) }
+  }
+  const error = out.ok ? null : `Not saved: ${out.error}`
+  update(muteError, () => error)
+  await load()
+}
+
 function Footer({ view }: { view: InboxView }) {
-  if (view.untracked === 0 && view.unread === 0) return null
+  const error = read(muteError)
   return (
     <Stack gap="sm">
       <Separator />
@@ -866,32 +1010,49 @@ function Footer({ view }: { view: InboxView }) {
           </Text>
         </Stack>
       )}
+      <Row>
+        <Button size="sm" variant="ghost" onPress={() => mute(!view.muted)}>
+          {view.muted ? 'Turn on notifications' : 'Mute notifications'}
+        </Button>
+      </Row>
+      {error !== null && (
+        <Text size="sm" tone="danger">
+          {error}
+        </Text>
+      )}
     </Stack>
   )
 }
 
-/** The tracked sections, or their empty state, then agents without a tracked section. */
+/** The agents that need the user, then the quiet ones: in each half the tracked sections, then the others. */
 function Body({ view }: { view: InboxView }) {
-  const others = view.others.map(agent => ({ key: `other:${agent.key}`, draw: <Other agent={agent} /> }))
-  const sections =
-    view.sections.length === 0
-      ? []
-      : view.sections.every(isEmpty)
-        ? [
-            {
-              key: 'nothing',
-              draw: (
-                <EmptyState
-                  title="Nothing waits on you"
-                  description={`${count(view.sections.length, 'agent', 'agents')} tracked, with no open questions or tasks.`}
-                  icon="bell"
-                />
-              ),
-            },
-          ]
-        : view.sections.map(section => ({ key: section.sessionId, draw: <Section section={section} /> }))
+  const now = Date.now()
+  const sections = view.sections.map(section => ({
+    key: section.sessionId,
+    needs: total(needsOf({ sections: [section], others: [] }, now)) > 0,
+    draw: <Section section={section} />,
+  }))
+  const others = view.others.map(agent => ({ key: `other:${agent.key}`, needs: agent.waiting, draw: <Other agent={agent} /> }))
+  // "Nothing waits on you" speaks for the bots too, so it needs a good read of each and no open row.
+  const areBotsClear = view.bots !== null && allRead(view.bots) && view.bots.bots.every(b => b.open === 0)
+  const nothing = {
+    key: 'nothing',
+    needs: false,
+    draw: !areBotsClear ? (
+      <Text muted>{`No open questions or tasks from ${count(view.sections.length, 'agent', 'agents')}`}</Text>
+    ) : (
+      <EmptyState
+        title="Nothing waits on you"
+        description={`${count(view.sections.length, 'agent', 'agents')} tracked, with no open questions or tasks.`}
+        icon="bell"
+      />
+    ),
+  }
+  // The empty state speaks for the whole workspace, so an untracked agent that waits keeps it away.
+  const isQuiet = sections.length > 0 && view.sections.every(isEmpty) && !view.others.some(o => o.waiting)
   // A workspace with only agents without tracked sections shows their notes.
-  const blocks = [...sections, ...others]
+  const all = [...(isQuiet ? [nothing] : sections), ...others]
+  const blocks = [...all.filter(b => b.needs), ...all.filter(b => !b.needs)]
   if (blocks.length === 0)
     return (
       <EmptyState
@@ -926,9 +1087,12 @@ export default function Panel() {
         </Stack>
       </Callout>
     )
+  const needs = headline(needsOf(state.view, Date.now()))
   return (
     <Stack gap="md">
+      {needs !== null && <Text weight="semibold">{needs}</Text>}
       <Body view={state.view} />
+      <Bots bots={state.view.bots} />
       <Footer view={state.view} />
     </Stack>
   )

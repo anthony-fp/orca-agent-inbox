@@ -16,6 +16,7 @@ import { ORCA, buildPrompt, screenText } from './core/model-text'
 import { nowRows } from './core/now'
 import type { Exchange, Ledger, Press } from './core/types'
 import type { ModelResult } from './model'
+import { addedIds } from './notices'
 import { STATE_KEY, emptySession, emptyState, newerVersion, upgradeState, type CurrentState, type PressLabel, type SessionState, type Turn } from './state'
 import { readTurn, type TurnRead } from './transcript'
 
@@ -44,6 +45,8 @@ export type TrackerDeps = {
   log?(message: string): void
   /** Called after each saved change, so the worker can tell the panel. */
   changed?(): void
+  /** The questions and tasks a model update added, once its own save succeeded. */
+  added?(sessionId: string, ids: string[]): void
   /** The handles of live terminals in every workspace, or null when unknown. Null evicts nothing. */
   live?(): ReadonlySet<string> | null
 }
@@ -292,10 +295,14 @@ export function createTracker(deps: TrackerDeps) {
         const result = await deps.model(buildPrompt(atTurn(ledgerNow, exchange.turn), exchange), sourceOf(exchange), s.agent === 'codex' ? s.codexHome ?? '' : undefined)
         if (result.ok) {
           // Apply to the ledger as it is now: a press may have closed a row while the model ran.
+          const before = state.sessions[sessionId].ledger
           update(sessionId, cur =>
             settle(cur, turn, applyExchangeUpdate(atTurn(cur.ledger, exchange.turn), result.update, exchange, clock.now(), promptAt), 0),
           )
+          const ids = addedIds(before, state.sessions[sessionId].ledger)
           await save()
+          // save() resolves without a write in read-only mode.
+          if (ids.length > 0 && !readOnly) deps.added?.(sessionId, ids)
           continue
         }
         deps.log?.(`turns: model ${result.reason} for ${turn.turnId}: ${result.detail}`)
@@ -506,6 +513,8 @@ export function createTracker(deps: TrackerDeps) {
      */
     edit(sessionId: string, change: (s: SessionState) => SessionState, opts: { undoOnFail?: boolean } = {}): Promise<void> {
       if (!state.sessions[sessionId]) return Promise.resolve()
+      // save() resolves without a write here, and this caller reports the result.
+      if (readOnly && opts.undoOnFail) return Promise.reject(new Error('turns: the stored state is of a newer version, so nothing is saved'))
       const before = state.sessions[sessionId]
       update(sessionId, cur => ({ ...change(cur), touchedAt: clock.now() }))
       const written = save()

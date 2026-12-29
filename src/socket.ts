@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 
 import { ORCA, ORCA_CODEX, promptNotes } from './core/model-text'
 import { recordClose, recordItem } from './core/tools'
+import { addedIds } from './notices'
 import { isObject, type SessionState, type State } from './state'
 
 /** macOS limits a unix socket path to 104 bytes, the last for the end mark. */
@@ -75,6 +76,8 @@ export type AnswerDeps = {
   state(): State
   edit(sessionId: string, change: (s: SessionState) => SessionState, opts?: { undoOnFail?: boolean }): Promise<void>
   now(): number
+  /** The questions and tasks a record call added, once its own save succeeded. */
+  added?(sessionId: string, ids: string[]): void
   /** The plan note for a session (planNote), read from its plan file now; null when its folder is not known. */
   planNote(sessionId: string): Promise<string | null>
   /** Maps the prompt hook's terminal to a session that has none yet. */
@@ -169,11 +172,14 @@ export function createAnswerer(deps: AnswerDeps): (request: unknown) => Promise<
       const run = request.type === 'record' ? recordItem : recordClose
       const args = isObject(request.args) ? request.args : {}
       // The agent hears "failed" and may call again: an unsaved item must not stay, or the retry makes a second one.
+      let ids: string[] = []
       const result = await apply(sessionId, s => {
         // The tool stamps with ledger.turn, so it reads the active turn; the ledger keeps the transcript's count.
         const r = run(host, { ...s.ledger, turn: activeTurn(s) }, args, deps.now())
+        ids = addedIds(s.ledger, r.ledger)
         return { session: { ...s, ledger: { ...r.ledger, turn: s.ledger.turn } }, out: r.result }
       }, { undoOnFail: true })
+      if (ids.length > 0) deps.added?.(sessionId, ids)
       return result === null ? { error: 'unknown session' } : { text: result }
     }
 

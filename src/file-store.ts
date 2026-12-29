@@ -1,8 +1,8 @@
 // The state in a file, not in one Orca storage value: Orca rejects a value over 262144 bytes (docs/file-store-spec.md).
 // Only the state key moves; any other key stays in Orca storage. The first load copies the old key, which then stays as
 // a frozen backup. Saves are enabled only after a load that succeeds (spec point 7). The newest worker owns the file:
-// a store that finds another id in `owner` stops writing (spec point 4). A key that 0.4.6 changed after the migration is
-// copied again (spec point 6).
+// a store that finds another id in `owner` stops writing, and its saves reject (spec point 4). A key that
+// 0.4.6 changed after the migration is copied again (spec point 6).
 import { createHash, randomBytes } from 'node:crypto'
 import * as fsp from 'node:fs/promises'
 import { join } from 'node:path'
@@ -14,6 +14,7 @@ const STATE = 'state.json'
 const OWNER = 'owner'
 /** The fingerprint of the state key the file was last copied from. */
 const FROM = `${STATE}.from`
+const LOST = 'turns: another worker owns the state'
 
 const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value ?? null)).digest('hex')
 
@@ -47,28 +48,33 @@ export function fileStore({ dir, backup, log, fs: override }: { dir: string; bac
     await write(OWNER, id)
   }
 
-  /** True while `owner` holds this store's id. A read that fails counts as another owner. */
-  async function owns(): Promise<boolean> {
+  /** True, from then on, once `owner` does not hold this store's id. A read that fails counts as another owner. */
+  async function lost(): Promise<boolean> {
     const text = await fs.readFile(join(dir, OWNER)).then(b => b.toString('utf8'), () => null)
-    return text === id
+    if (text !== id && !readOnly) {
+      log(LOST)
+      readOnly = true
+    }
+    return readOnly
   }
 
   /**
    * Writes a 0600 temp file, then renames it over `name`. A failure removes the temp file. Any file but `owner` is
-   * renamed only while this store owns the state; once it does not, the write resolves and writes nothing.
+   * renamed only while this store owns the state; once it does not, the write resolves and writes nothing, so a load that
+   * loses ownership still gives its value. `set` rejects then. The check runs again after the rename: a newer worker that
+   * started in between may not know what was written, so `set` must not report it as saved.
    */
   async function write(name: string, text: string): Promise<void> {
     if (readOnly) return
     const temp = join(dir, `${name}.tmp-${randomBytes(6).toString('hex')}`)
     try {
       await fs.writeFile(temp, text, { mode: 0o600 })
-      if (name !== OWNER && !(await owns())) {
-        if (!readOnly) log('turns: another worker owns the state')
-        readOnly = true
+      if (name !== OWNER && (await lost())) {
         await fsp.unlink(temp).catch(() => undefined)
         return
       }
       await fs.rename(temp, join(dir, name))
+      if (name !== OWNER) await lost()
     } catch (e) {
       await fsp.unlink(temp).catch(() => undefined)
       throw e
@@ -152,6 +158,7 @@ export function fileStore({ dir, backup, log, fs: override }: { dir: string; bac
       if (latched) throw latched.error
       if (!loaded) throw new Error('turns: the state is not saved before the state loads')
       await write(STATE, JSON.stringify(value))
+      if (readOnly) throw new Error(LOST)
     },
   }
 }

@@ -722,3 +722,53 @@ test('Codex notify waits at most five seconds for the worker, then runs the user
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('added: a record calls it with the new row once its own save resolves; a repeat, a finding and a close do not', async () => {
+  const added: [string, string[]][] = []
+  const storage = memoryStorage()
+  const time = fakeClock(1000)
+  const tracker = createTracker({ storage, clock: time.clock, read: async () => null, model: async () => ({ ok: false, reason: 'failed', detail: '', ms: 0 }) })
+  await tracker.start()
+  await tracker.track(T, S)
+  const answer = createAnswerer({
+    state: () => tracker.state(), edit: (id, change, opts) => tracker.edit(id, change, opts), now: time.now, planNote: async () => null,
+    added: (id, ids) => {
+      assert.equal(storage.saved().sessions[id].ledger.items.length, 1, 'saved before the call')
+      added.push([id, ids])
+    },
+  })
+  const args = { kind: 'question', ask: 'Ship the parser today?', options: ['Yes', 'No'] }
+  for (const request of [{ type: 'record', args }, { type: 'record', args }, { type: 'record', args: FINDING }, { type: 'close', args: { id: 'i1', answer: 'Yes' } }])
+    text(await answer({ ...request, sessionId: S }))
+  assert.deepEqual(added, [[S, ['i1']]])
+})
+
+test('added: a record whose save fails never calls it, though a save of another session goes through; also with a slow or failed undo', async () => {
+  for (const undo of ['ok', 'slow', 'fails'] as const) {
+    const added: string[][] = []
+    const time = fakeClock(1000)
+    let release = () => {}
+    /** What the next writes do, in order; the rest resolve. */
+    const writes: (() => Promise<void>)[] = []
+    const reject = async () => { throw new Error('disk full') }
+    const storage = { get: async () => null, set: async () => writes.shift()?.() }
+    const tracker = createTracker({ storage, clock: time.clock, read: async () => null, model: async () => ({ ok: false, reason: 'failed', detail: '', ms: 0 }) })
+    await tracker.start()
+    await tracker.track(T, S)
+    await tracker.track('terminal-2', 'session-2')
+    const answer = createAnswerer({
+      state: () => tracker.state(), edit: (id, change, opts) => tracker.edit(id, change, opts), now: time.now, planNote: async () => null,
+      added: (_id, ids) => void added.push(ids),
+    })
+    // The record's write, the other session's write, then the undo's.
+    writes.push(reject, async () => undefined, undo === 'ok' ? async () => undefined : undo === 'fails' ? reject : () => new Promise(done => { release = done }))
+    const record = answer({ type: 'record', sessionId: S, args: { kind: 'question', ask: 'Ship the parser today?', options: ['Yes', 'No'] } })
+    const failed = assert.rejects(record, /disk full/)
+    await tracker.edit('session-2', s => ({ ...s, cwd: '/w' }))
+    await time.run()
+    release()
+    await failed
+    assert.equal(writes.length, 0, 'all three writes ran')
+    assert.deepEqual(added, [], undo)
+  }
+})
